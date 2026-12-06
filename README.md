@@ -28,14 +28,15 @@ Full detail, including how each check was shown to be able to fail, is in
 | Mutation: differential harness | 10/10 caught |
 | Mutation: Rust test suite | 21/21 caught |
 | Verus `--no-cheating` | 46 verified, 0 errors (KV-cache, `Weights::layer`, Q8_0 bounds) |
-| Rust tests | 96, green in debug **and** release (MSRV 1.70.0) |
+| Rust tests | 99, green in debug **and** release (CI also targets Rust 1.70.0) |
 | Throughput | 835 tok/s single-threaded on M3 (5.4x over naive dot; optional persistent pool `-t/--threads` and Q8_0) |
 
 ## Quick start
 
 ```sh
 cargo build --release --locked
-cargo test --locked                     # 96 tests (debug + release)
+cargo test --locked
+cargo test --release --locked
 ```
 
 Generate from text, with a real checkpoint:

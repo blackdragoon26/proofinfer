@@ -50,7 +50,7 @@
   verus/                     Verus proof of KV-cache, weight-layer, and Q8_0 block/scale
                              index safety (46 conditions, machine-checked; rendered
                              to site/proof.html; see its README for the scope)
-                             plus check_citations.py, which checks 13 symbol-scoped
+                             plus check_citations.py, which checks 18 symbol-scoped
                              expressions across both src/ and verus/
   .github/workflows/ci.yml   six jobs, no `|| true`, no continue-on-error</code></pre>
 
@@ -77,6 +77,22 @@
 </ul>
 
 <p><strong>Bugs found by the byte-identity check that no unit test caught.</strong> Generation originally stopped on EOS; llama2.c stops on BOS, which is the document delimiter these models are trained with, so with stories15M our output ran straight past the end of the first story. Output was also printed by decoding the whole sequence at once, whereas <code>run.c</code> prints per token through <code>safe_printf</code>, which drops single non-printable bytes. Both were found by <code>bench.py</code> and neither was findable from the differential test, which does not look at text at all.</p>
+
+<h3>KV-cache sequence state</h3>
+<p>FP32 and Q8_0 use the same position counter in direct and pooled execution. <code>next_position()</code> is the length of the committed prefix, which starts at zero.</p>
+
+<table>
+<thead><tr><th>State or operation</th><th>Position contract</th></tr></thead>
+<tbody>
+<tr><td>New or reset</td><td>Forward position zero. Reset discards the old prefix in constant time.</td></tr>
+<tr><td>Advancing</td><td>Forward the next position. A successful step commits that row for every layer and advances the counter once.</td></tr>
+<tr><td>Full</td><td><code>next_position()</code> equals <code>seq_len</code>. Reset to start another sequence.</td></tr>
+<tr><td>Rejected step</td><td>An in-range gap, repeat or rewind returns <code>PositionOutOfOrder { pos, expected }</code>. Positions at or above <code>seq_len</code> return <code>PositionOutOfRange</code> for a valid token and compatible state.</td></tr>
+</tbody></table>
+
+<p>An error returned by forward leaves the committed prefix and next position intact. The current forward errors reject the input before any cache writes. Retry a rejected token at the same next position with a valid ID. Each layer overwrites its current row before attention reads through that position, so rows outside the committed prefix can stay allocated across reset.</p>
+
+<p>The generation wrappers validate the sampling settings, the entire prompt, the prompt-plus-generation budget and state compatibility before resetting the state. They forward the full prompt from zero, even with a zero generation budget. A predicted BOS stops before delivery and forwarding. A callback returning <code>false</code> or an exhausted budget stops after delivery and before forwarding the last delivered token. A sampling error leaves any successful forwards committed. To continue manually after a callback or budget stop, forward the last delivered token at <code>next_position()</code>.</p>
 
 <h3>Trusted computing base</h3>
 <p>Stated plainly, because it is the honest answer to "how much do you actually trust this?": the Rust compiler and <code>std</code>, the f32 semantics of the CPU, the checkpoint parsing code, and the reference implementation being tested against. Everything above those is tested. Those are assumed, and the assumption is written down rather than implied.</p>

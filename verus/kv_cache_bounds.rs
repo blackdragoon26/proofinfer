@@ -14,6 +14,8 @@
 //! verification of the crate. `verus/README.md` gives the symbol-scoped
 //! mapping, the scope of what is and is not covered, and the command that
 //! checks this file.
+//! The runtime also checks contiguous positions before writing cache rows.
+//! This model covers the bounds at one position and omits sequence state.
 //!
 //! Layout:
 //!   1. `Shapes`, a ghost model of the config and the derived dimensions
@@ -284,7 +286,7 @@ pub proof fn lemma_gqa_head_in_range(s: &Shapes, h: int)
 
 /// The `pos + 1` live rows fit in one layer because `pos < seq_len`.
 ///
-/// This is the step that turns the caller's guard in `model.rs::State::forward`
+/// This is the step that turns the runtime guard in `model.rs::State::check_step`
 /// into attention's precondition in `ops.rs::attention`
 /// (`limit * kv_dim <= key_cache.len()`).
 pub proof fn lemma_limit_rows_fit_in_layer(s: &Shapes, pos: int)
@@ -847,7 +849,7 @@ pub fn exec_forward_cache_write_and_layer_slice(
         head_size > 0,
         n_kv_heads > 0,
         n_heads % n_kv_heads == 0,
-        // `model.rs::State::forward`'s guard
+        // `model.rs::State::check_step`'s context guard
         pos < seq_len,
         // `model.rs::State::new`'s `checked_mul` + `lemma_kv_dim_le_dim`
         head_size * n_kv_heads <= usize::MAX,

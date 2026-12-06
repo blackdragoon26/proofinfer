@@ -9,7 +9,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, RwLock};
 
-use crate::model::{select_next_token, Rng, RunError, SampleConfig, State, Weights};
+use crate::model::{
+    check_generation_input, select_next_token, Rng, RunError, SampleConfig, State, Weights,
+};
 use crate::ops::{self, QSlice};
 use crate::quant::{QuantizedState, QuantizedWeights};
 
@@ -359,7 +361,7 @@ fn q80_eval_rows(
 
 /// Run one FP32 forward step using a persistent [`WorkerPool`].
 ///
-/// Produces bit-for-bit identical logits to [`State::forward`].
+/// Uses the position contract of [`State::forward`] and returns the same logits.
 pub fn forward_fp32_pooled<'s>(
     state: &'s mut State,
     w: &Weights,
@@ -368,26 +370,8 @@ pub fn forward_fp32_pooled<'s>(
     pos: usize,
 ) -> Result<&'s [f32], RunError> {
     let cfg = &w.config;
-    if state.config != *cfg {
-        return Err(RunError::StateMismatch {
-            detail: format!(
-                "state config {:?} does not match weights config {:?}",
-                state.config, cfg
-            ),
-        });
-    }
-    if token as usize >= cfg.vocab_size {
-        return Err(RunError::TokenOutOfRange {
-            token,
-            vocab_size: cfg.vocab_size,
-        });
-    }
-    if pos >= cfg.seq_len {
-        return Err(RunError::PositionOutOfRange {
-            pos,
-            seq_len: cfg.seq_len,
-        });
-    }
+    state.check_config(cfg)?;
+    state.check_step(token, pos)?;
 
     let dims = w.attention_dims();
     let d = cfg.dim;
@@ -474,12 +458,12 @@ pub fn forward_fp32_pooled<'s>(
         d,
     );
 
-    Ok(&state.logits)
+    Ok(state.commit_step(pos))
 }
 
 /// Run one Q8_0 forward step using a persistent [`WorkerPool`].
 ///
-/// Produces bit-for-bit identical logits to [`QuantizedState::forward`].
+/// Uses the position contract of [`QuantizedState::forward`] and returns the same logits.
 pub fn forward_q80_pooled<'s>(
     state: &'s mut QuantizedState,
     w: &QuantizedWeights,
@@ -488,26 +472,8 @@ pub fn forward_q80_pooled<'s>(
     pos: usize,
 ) -> Result<&'s [f32], RunError> {
     let cfg = &w.config;
-    if state.base.config != *cfg || state.group_size != w.group_size {
-        return Err(RunError::StateMismatch {
-            detail: format!(
-                "quantized state config {:?} (gs={}) does not match weights {:?} (gs={})",
-                state.base.config, state.group_size, cfg, w.group_size
-            ),
-        });
-    }
-    if token as usize >= cfg.vocab_size {
-        return Err(RunError::TokenOutOfRange {
-            token,
-            vocab_size: cfg.vocab_size,
-        });
-    }
-    if pos >= cfg.seq_len {
-        return Err(RunError::PositionOutOfRange {
-            pos,
-            seq_len: cfg.seq_len,
-        });
-    }
+    state.check_weights(w)?;
+    state.base.check_step(token, pos)?;
 
     let dims = w.attention_dims();
     let d = cfg.dim;
@@ -667,7 +633,7 @@ pub fn forward_q80_pooled<'s>(
         d,
     );
 
-    Ok(&state.base.logits)
+    Ok(state.base.commit_step(pos))
 }
 
 /// Run a persistent FP32 worker pool over `body`.
@@ -699,6 +665,8 @@ where
 }
 
 /// Stream up to `n` tokens from an FP32 model using a persistent worker pool.
+///
+/// See [`crate::model::generate_sampled_stream`] for state reuse and stopping behavior.
 pub fn generate_fp32_pooled_stream<F>(
     w: &Weights,
     state: &mut State,
@@ -711,22 +679,11 @@ pub fn generate_fp32_pooled_stream<F>(
 where
     F: FnMut(u32) -> bool,
 {
-    sample.validate()?;
-    if prompt.is_empty() {
-        return Err(RunError::EmptyPrompt);
-    }
-    if prompt
-        .len()
-        .checked_add(n)
-        .map_or(true, |total| total > w.config.seq_len)
-    {
-        return Err(RunError::TooManyTokens {
-            requested: prompt.len().saturating_add(n),
-            seq_len: w.config.seq_len,
-        });
-    }
+    check_generation_input(&w.config, prompt, n, sample)?;
+    state.check_config(&w.config)?;
 
     with_fp32_pool(w, threads, |pool| {
+        state.reset();
         let mut rng = Rng::new(sample.seed);
         let mut probs: Vec<f32> = Vec::new();
         let mut candidates: Vec<(usize, f32)> = Vec::new();
@@ -762,6 +719,8 @@ where
 }
 
 /// Stream up to `n` tokens from a Q8_0 model using a persistent worker pool.
+///
+/// See [`crate::model::generate_sampled_stream`] for state reuse and stopping behavior.
 pub fn generate_q80_pooled_stream<F>(
     w: &QuantizedWeights,
     state: &mut QuantizedState,
@@ -774,22 +733,11 @@ pub fn generate_q80_pooled_stream<F>(
 where
     F: FnMut(u32) -> bool,
 {
-    sample.validate()?;
-    if prompt.is_empty() {
-        return Err(RunError::EmptyPrompt);
-    }
-    if prompt
-        .len()
-        .checked_add(n)
-        .map_or(true, |total| total > w.config.seq_len)
-    {
-        return Err(RunError::TooManyTokens {
-            requested: prompt.len().saturating_add(n),
-            seq_len: w.config.seq_len,
-        });
-    }
+    check_generation_input(&w.config, prompt, n, sample)?;
+    state.check_weights(w)?;
 
     with_q80_pool(w, threads, |pool| {
+        state.reset();
         let mut rng = Rng::new(sample.seed);
         let mut probs: Vec<f32> = Vec::new();
         let mut candidates: Vec<(usize, f32)> = Vec::new();

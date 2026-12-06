@@ -1,7 +1,9 @@
 //! Tests for Q8_0 v2 checkpoint loading, quantized forward/generation, and
 //! bit-for-bit parity between single-threaded and persistent-pool execution.
 
-use proofinfer::model::{Config, LoadError, SampleConfig, State, Weights};
+use proofinfer::model::{
+    generate_sampled_stream, Config, LoadError, RunError, SampleConfig, State, Weights,
+};
 use proofinfer::ops;
 use proofinfer::pool;
 use proofinfer::quant::{
@@ -356,4 +358,280 @@ fn fp32_persistent_pool_is_bit_identical_to_single_threaded_forward() {
             }
         });
     }
+}
+
+fn assert_logits_bits(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "logit {i} differs");
+    }
+}
+
+fn assert_contiguous_prefix<S: Clone>(
+    cfg: &Config,
+    mut state: S,
+    forward: impl Fn(&mut S, u32, usize) -> Result<&[f32], RunError>,
+    reset: impl Fn(&mut S),
+    position: impl Fn(&S) -> usize,
+    logits: impl Fn(&S) -> &[f32],
+) {
+    let fresh = state.clone();
+    assert_eq!(position(&state), 0);
+    assert_eq!(
+        forward(&mut state, 9, 1).unwrap_err(),
+        RunError::PositionOutOfOrder {
+            pos: 1,
+            expected: 0
+        }
+    );
+
+    for (pos, token) in [3, 7].into_iter().enumerate() {
+        forward(&mut state, token, pos).unwrap();
+        assert_eq!(position(&state), pos + 1);
+    }
+    let mut uninterrupted = state.clone();
+    for pos in [3, 1, 0] {
+        assert_eq!(
+            forward(&mut state, 9, pos).unwrap_err(),
+            RunError::PositionOutOfOrder { pos, expected: 2 }
+        );
+        assert_eq!(position(&state), 2);
+        assert_logits_bits(logits(&state), logits(&uninterrupted));
+    }
+    let vocab_size = cfg.vocab_size;
+    let token = vocab_size as u32;
+    assert_eq!(
+        forward(&mut state, token, 2).unwrap_err(),
+        RunError::TokenOutOfRange { token, vocab_size }
+    );
+    assert_eq!(position(&state), 2);
+    assert_logits_bits(logits(&state), logits(&uninterrupted));
+
+    let seq_len = cfg.seq_len;
+    for pos in 2..seq_len {
+        let token = (pos + 10) as u32;
+        let expected = forward(&mut uninterrupted, token, pos).unwrap();
+        assert_logits_bits(forward(&mut state, token, pos).unwrap(), expected);
+        assert_eq!(position(&state), pos + 1);
+    }
+    for pos in [seq_len, usize::MAX] {
+        assert_eq!(
+            forward(&mut state, 9, pos).unwrap_err(),
+            RunError::PositionOutOfRange { pos, seq_len }
+        );
+    }
+    assert_eq!(
+        forward(&mut state, 9, seq_len - 1).unwrap_err(),
+        RunError::PositionOutOfOrder {
+            pos: seq_len - 1,
+            expected: seq_len
+        }
+    );
+    assert_eq!(position(&state), seq_len);
+    assert_logits_bits(logits(&state), logits(&uninterrupted));
+
+    reset(&mut state);
+    assert_eq!(position(&state), 0);
+    assert_eq!(
+        forward(&mut state, 7, 1).unwrap_err(),
+        RunError::PositionOutOfOrder {
+            pos: 1,
+            expected: 0
+        }
+    );
+    let mut fresh = fresh;
+    for (pos, token) in [12, 42, 8, 13].into_iter().enumerate() {
+        let expected = forward(&mut fresh, token, pos).unwrap();
+        assert_logits_bits(forward(&mut state, token, pos).unwrap(), expected);
+    }
+}
+
+#[test]
+fn fp32_direct_and_pooled_enforce_contiguous_positions() {
+    let w = Weights::from_bytes(&build_fp32_checkpoint(128, 256, 2, 4, 2, 1200, 8)).unwrap();
+    let state = State::new(&w.config).unwrap();
+    assert_contiguous_prefix(
+        &w.config,
+        state.clone(),
+        |s, t, pos| s.forward(&w, t, pos),
+        State::reset,
+        State::next_position,
+        State::logits,
+    );
+    pool::with_fp32_pool(&w, 2, |p| {
+        assert_contiguous_prefix(
+            &w.config,
+            state,
+            |s, t, pos| pool::forward_fp32_pooled(s, &w, p, t, pos),
+            State::reset,
+            State::next_position,
+            State::logits,
+        );
+    });
+}
+
+#[test]
+fn q80_direct_and_pooled_enforce_contiguous_positions() {
+    let cfg = Config {
+        dim: 128,
+        hidden_dim: 256,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        vocab_size: 1200,
+        seq_len: 8,
+    };
+    let w = QuantizedWeights::from_bytes(&build_q80_checkpoint(&cfg, false, 32)).unwrap();
+    let state = QuantizedState::new(&cfg, w.group_size).unwrap();
+    assert_contiguous_prefix(
+        &cfg,
+        state.clone(),
+        |s, t, pos| s.forward(&w, t, pos),
+        QuantizedState::reset,
+        QuantizedState::next_position,
+        QuantizedState::logits,
+    );
+    pool::with_q80_pool(&w, 2, |p| {
+        assert_contiguous_prefix(
+            &cfg,
+            state,
+            |s, t, pos| pool::forward_q80_pooled(s, &w, p, t, pos),
+            QuantizedState::reset,
+            QuantizedState::next_position,
+            QuantizedState::logits,
+        );
+    });
+}
+
+fn assert_stream_positions<S>(
+    mut state: S,
+    position: impl Fn(&S) -> usize,
+    mut stream: impl FnMut(
+        &mut S,
+        &[u32],
+        usize,
+        SampleConfig,
+        &mut dyn FnMut(u32) -> bool,
+    ) -> Result<usize, RunError>,
+) {
+    let sample = SampleConfig::default();
+    // Token 2 predicts itself. The budget stops before forwarding the third
+    // delivered token, so the prompt and two generated tokens are committed.
+    let mut tokens = Vec::new();
+    let count = stream(&mut state, &[0, 2], 3, sample, &mut |t| {
+        tokens.push(t);
+        true
+    })
+    .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(tokens, [2, 2, 2]);
+    assert_eq!(position(&state), 4);
+
+    let mut unexpected_token = |t| panic!("unexpected delivered token {t}");
+    assert_eq!(
+        stream(&mut state, &[2, 8], 3, sample, &mut unexpected_token).unwrap_err(),
+        RunError::TokenOutOfRange {
+            token: 8,
+            vocab_size: 8
+        }
+    );
+    assert_eq!(position(&state), 4);
+    assert_eq!(
+        stream(&mut state, &[], 3, sample, &mut unexpected_token).unwrap_err(),
+        RunError::EmptyPrompt
+    );
+    assert_eq!(position(&state), 4);
+    assert_eq!(
+        stream(&mut state, &[2], 8, sample, &mut unexpected_token).unwrap_err(),
+        RunError::TooManyTokens {
+            requested: 9,
+            seq_len: 8
+        }
+    );
+    assert_eq!(position(&state), 4);
+    let invalid = SampleConfig {
+        temperature: -1.0,
+        ..sample
+    };
+    assert!(matches!(
+        stream(&mut state, &[2], 3, invalid, &mut unexpected_token),
+        Err(RunError::InvalidSampleConfig { .. })
+    ));
+    assert_eq!(position(&state), 4);
+
+    // Token 0 predicts BOS. A different prompt replaces the old sequence,
+    // and the predicted BOS is neither delivered nor forwarded.
+    assert_eq!(
+        stream(&mut state, &[2, 0], 3, sample, &mut unexpected_token).unwrap(),
+        0
+    );
+    assert_eq!(position(&state), 2);
+
+    tokens.clear();
+    let count = stream(&mut state, &[2], 4, sample, &mut |t| {
+        tokens.push(t);
+        tokens.len() < 2
+    })
+    .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(tokens, [2, 2]);
+    assert_eq!(position(&state), 2);
+
+    assert_eq!(
+        stream(&mut state, &[0, 2, 2], 0, sample, &mut unexpected_token).unwrap(),
+        0
+    );
+    assert_eq!(position(&state), 3);
+}
+
+#[test]
+fn fp32_and_q80_streams_commit_only_forwarded_positions() {
+    let mut fp32 = Weights::from_bytes(&build_fp32_checkpoint(8, 8, 1, 2, 1, 8, 8)).unwrap();
+    let cfg = fp32.config;
+    let mut q80 = QuantizedWeights::from_bytes(&build_q80_checkpoint(&cfg, true, 4)).unwrap();
+
+    // Synthetic tied classifiers with deterministic predictions. Zero the
+    // residual branches so the final projection sees only the normed embedding.
+    fp32.wo.fill(0.0);
+    fp32.w2.fill(0.0);
+    fp32.rms_final.fill(1.0);
+    fp32.tok_embedding.fill(0.0);
+    fp32.tok_embedding[0] = 0.5;
+    fp32.tok_embedding[cfg.dim] = 1.0; // BOS has the largest dot with token 0.
+    fp32.tok_embedding[2 * cfg.dim + 1] = 1.0;
+    q80.wo.q.fill(0);
+    q80.w2.q.fill(0);
+    q80.rms_final.fill(1.0);
+    q80.tok_embedding.copy_from_slice(&fp32.tok_embedding);
+    ops::quantize_q80(
+        &mut q80.q_tokens.q,
+        &mut q80.q_tokens.s,
+        &q80.tok_embedding,
+        q80.group_size,
+    );
+
+    assert_stream_positions(
+        State::new(&cfg).unwrap(),
+        State::next_position,
+        |s, p, n, sample, on_token| generate_sampled_stream(&fp32, s, p, n, sample, on_token),
+    );
+    assert_stream_positions(
+        State::new(&cfg).unwrap(),
+        State::next_position,
+        |s, p, n, sample, on_token| {
+            pool::generate_fp32_pooled_stream(&fp32, s, p, n, sample, 2, on_token)
+        },
+    );
+    assert_stream_positions(
+        QuantizedState::new(&cfg, q80.group_size).unwrap(),
+        QuantizedState::next_position,
+        |s, p, n, sample, on_token| generate_q80_sampled_stream(&q80, s, p, n, sample, on_token),
+    );
+    assert_stream_positions(
+        QuantizedState::new(&cfg, q80.group_size).unwrap(),
+        QuantizedState::next_position,
+        |s, p, n, sample, on_token| {
+            pool::generate_q80_pooled_stream(&q80, s, p, n, sample, 2, on_token)
+        },
+    );
 }

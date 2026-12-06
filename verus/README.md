@@ -121,7 +121,7 @@ bidirectionally against both `src/` and `verus/kv_cache_bounds.rs` by
 | `model.rs::State::forward` | `let kv_layer_stride = cfg.seq_len * kv_dim` | `Shapes::kv_layer_stride`, `exec_forward_cache_write_and_layer_slice` |
 | `model.rs::State::forward` | `let base = l*stride + pos*kv_dim; key_cache/value_cache[base..base+kv_dim]` | `lemma_cache_write_in_cache`, `exec_forward_cache_write_and_layer_slice` |
 | `model.rs::State::forward` | `layer_start`/`layer_end`, `&self.key_cache[layer_start..layer_end]` / `&self.value_cache[layer_start..layer_end]` passed to `attention` | `lemma_layer_slice_in_cache`, `exec_forward_cache_write_and_layer_slice` calling `exec_attention_read` |
-| `model.rs::State::forward` | `if pos >= cfg.seq_len { return Err(..) }` | the `pos < seq_len` hypothesis everywhere |
+| `model.rs::State::check_step` | rejects `pos >= self.config.seq_len` | the `pos < seq_len` hypothesis everywhere |
 | `ops.rs::dot_q80` | `let n_groups = d / group_size; &w.q[start..end], &x.q[start..end], w.s[g], x.s[g]` | `lemma_q80_group_slice_in_row`, `exec_q80_dot_bounds` |
 | `ops.rs::matmul_q80` | `&w.q[i*d..i*d+d]`, `&w.s[i*row_groups..i*row_groups+row_groups]` | `lemma_q80_row_and_scale_in_matrix`, `exec_q80_matmul_bounds` calling `exec_q80_dot_bounds` |
 
@@ -182,9 +182,8 @@ claiming otherwise.**
    `try_fold` used while loading checkpoint weight tensors is not modelled in
    Verus; `exec_weight_layer_slice` takes `buf.len() == n_layers * per_layer`
    and `n_layers * per_layer <= usize::MAX` as `requires`.
-4. **The `pos < seq_len` guard is assumed, not proved.**
-   `model.rs::State::forward`'s guard is read as a precondition of `forward`,
-   and the proof is conditional on it.
+4. **The proof assumes `pos < seq_len`.** The runtime guard in
+   `model.rs::State::check_step` supplies that precondition.
 5. **The `debug_assert!`s in `ops.rs::attention` are compiled out in release.**
    They are *not* what makes the code safe. The safety argument is the
    composed arithmetic across `exec_forward_cache_write_and_layer_slice` and
@@ -212,11 +211,16 @@ claiming otherwise.**
    this proof. The differential test is what catches that one. Stating
    `lemma_gqa_head_in_range` is about totality of the mapping, not about it
    being the *right* mapping.
-10. **Order of positions is not modelled.** That positions must be fed
-    `0, 1, 2, ...` in order is a caller obligation
-    (`model.rs::State::forward@doc`), not a checked precondition. A hole left
-    by feeding position 7 before position 3 reads as zeros and is perfectly in
-    bounds.
+10. **Position order is checked by the runtime.** `model.rs::State::new` and
+    `model.rs::State::reset` set the next position to zero.
+    `model.rs::State::check_step` rejects gaps and rewinds before KV writes in
+    `model.rs::State::forward`, `quant.rs::QuantizedState::forward`,
+    `pool.rs::forward_fp32_pooled` and `pool.rs::forward_q80_pooled`.
+    Each successful step advances through `model.rs::State::commit_step`
+    after computing logits. Rust tests exercise the sequence transitions and
+    the citation checker tracks the guard, writes and commit in source order.
+    The Verus model covers the index arithmetic for a single position. The
+    sequence state and validity of cached values are outside that proof.
 11. **Bounds safety is not memory safety.** Nothing here covers use-after-free,
     aliasing, or anything the Rust compiler does not already cover.
 
@@ -270,8 +274,7 @@ flag makes that machine-checked rather than a promise in a comment.
 
 ## 5. Verification status
 
-**Machine-checked and currently passing.** This is a real run, not a
-transcription of one.
+**Recorded Verus verification of the index model.**
 
 ```
 $ verus --version
@@ -294,8 +297,8 @@ $ echo $?
 - rustc `1.98.1`, installed into an isolated `RUSTUP_HOME`. No `vargo`, no
   `cargo install`, nothing added to `Cargo.toml` or `Cargo.lock`.
 - Wall clock for the verification itself: ~4 s on x86_64 Linux.
-- `verus/check_citations.py --self-test` (11/11 mutations rejected) and
-  `verus/check_citations.py` (13 symbol-scoped bidirectional citations) both
+- `verus/check_citations.py --self-test` (18/18 mutations rejected) and
+  `verus/check_citations.py` (18 symbol-scoped citations) both
   pass across `src/` and `verus/kv_cache_bounds.rs`.
 - `grep` finds no `assume`, `admit`, or `external_body` in the file, and
   `--no-cheating` passes, which is the stronger of the two claims.

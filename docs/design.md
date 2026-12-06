@@ -38,7 +38,7 @@ proofinfer/
   verus/                     Verus proof of KV-cache, weight-layer, and Q8_0 block/scale
                              index safety (46 conditions, machine-checked; rendered
                              to site/proof.html; see its README for the scope)
-                             plus check_citations.py, which checks 13 symbol-scoped
+                             plus check_citations.py, which checks 18 symbol-scoped
                              expressions across both src/ and verus/
   .github/workflows/ci.yml   six jobs, no `|| true`, no continue-on-error
 ```
@@ -102,6 +102,33 @@ the whole sequence at once, whereas `run.c` prints per token through
 `safe_printf`, which drops single non-printable bytes. Both were found by
 `bench.py` and neither was findable from the differential test, which does not
 look at text at all.
+
+### KV-cache sequence state
+
+FP32 and Q8_0 use the same position counter in direct and pooled execution.
+`next_position()` is the length of the committed prefix, which starts at zero.
+
+| State or operation | Position contract |
+|---|---|
+| New or reset | Forward position zero. Reset discards the old prefix in constant time. |
+| Advancing | Forward the next position. A successful step commits that row for every layer and advances the counter once. |
+| Full | `next_position()` equals `seq_len`. Reset to start another sequence. |
+| Rejected step | An in-range gap, repeat or rewind returns `PositionOutOfOrder { pos, expected }`. Positions at or above `seq_len` return `PositionOutOfRange` for a valid token and compatible state. |
+
+An error returned by forward leaves the committed prefix and next position
+intact. The current forward errors reject the input before any cache writes.
+Retry a rejected token at the same next position with a valid ID. Each layer
+overwrites its current row before attention reads through that position, so
+rows outside the committed prefix can stay allocated across reset.
+
+The generation wrappers validate the sampling settings, the entire prompt,
+the prompt-plus-generation budget and state compatibility before resetting the
+state. They forward the full prompt from zero, even with a zero generation
+budget. A predicted BOS stops before delivery and forwarding. A callback
+returning `false` or an exhausted budget stops after delivery and before
+forwarding the last delivered token. A sampling error leaves any successful
+forwards committed. To continue manually after a callback or budget stop,
+forward the last delivered token at `next_position()`.
 
 ### Trusted computing base
 
