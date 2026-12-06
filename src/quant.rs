@@ -572,12 +572,11 @@ impl QuantizedState {
             ops::rope(&mut self.base.q, dims.n_heads, dims.head_size, pos);
             ops::rope(&mut self.base.k, dims.n_kv_heads, dims.head_size, pos);
 
-            let base = l * kv_layer_stride + pos * kv_dim;
-            self.base.key_cache[base..base + kv_dim].copy_from_slice(&self.base.k);
-            self.base.value_cache[base..base + kv_dim].copy_from_slice(&self.base.v);
+            let (layer_start, layer_end) = crate::cache::cache_layer_range(l, kv_layer_stride);
+            let (row_start, row_end) = crate::cache::cache_row_range(layer_start, pos, kv_dim);
+            self.base.key_cache[row_start..row_end].copy_from_slice(&self.base.k);
+            self.base.value_cache[row_start..row_end].copy_from_slice(&self.base.v);
 
-            let layer_start = l * kv_layer_stride;
-            let layer_end = layer_start + kv_layer_stride;
             ops::attention(
                 &mut self.base.att,
                 &self.base.q,

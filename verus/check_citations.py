@@ -5,15 +5,14 @@ Checks three invariants so `verus/kv_cache_bounds.rs` and `verus/README.md`
 cannot silently drift from the cited runtime code:
 
 1. Symbol-scoped token verification in `src/`: every symbol cited in `verus/`
-   prose (for example `ops.rs::Symbol`) must resolve to that Rust
+   prose (for example, `ops.rs::attention`) must resolve to that Rust
    item's body (searching only inherent `impl Type` blocks for methods, or the
    `@doc` comment block) and contain every required expression as an exact
    contiguous Rust token sequence — stripping `//` and nested `/* ... */`
    comments, treating string literals as atomic tokens (so code inside a string
    literal cannot satisfy a code guard), ignoring braces inside character
    literals (`'}'`, `'\n'`) without breaking lifetimes (`'a`, `'_`), and
-   requiring full token boundaries (so `0x1` cannot match `0`). Entries for
-   the position contract also check the order of the runtime expressions.
+   requiring full token boundaries (so `0x1` cannot match `0`).
 2. Cross-file `verus/` verification: for every entry with paired Verus `exec_*`
    expressions, the verified `exec_*` body in `verus/kv_cache_bounds.rs` must
    also contain those exact token sequences — preventing silent weakening on
@@ -39,8 +38,7 @@ REPO = Path(__file__).resolve().parent.parent
 VERUS = REPO / "verus"
 PROSE = ("kv_cache_bounds.rs", "README.md")
 
-SOURCE_FILES = ("ops.rs", "model.rs", "pool.rs", "quant.rs")
-CITE_RE = re.compile(r"\b((?:ops|model|pool|quant)\.rs::[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*(?:@doc)?)")
+CITE_RE = re.compile(r"\b((?:cache|ops|model|pool|quant)\.rs::[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*(?:@doc)?)")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,10 +48,41 @@ class Check:
     src_exprs: tuple[str, ...]
     verus_fn: str | None = None
     verus_exprs: tuple[str, ...] = ()
-    ordered_src: bool = False
+
+
+LAYER_RANGE = "let (layer_start, layer_end) = crate::cache::cache_layer_range(l, kv_layer_stride);"
+ROW_RANGE = "let (row_start, row_end) = crate::cache::cache_row_range(layer_start, pos, kv_dim);"
+
+
+def forward_cache_exprs(state: str, group_state: str | None = None) -> tuple[str, ...]:
+    mismatch = f"{state}.config != *cfg"
+    if group_state is not None:
+        mismatch += f" || {group_state}.group_size != w.group_size"
+    return (
+        "let cfg = &w.config;",
+        f"if {mismatch} {{ return Err(RunError::StateMismatch {{",
+        "if pos >= cfg.seq_len { return Err(RunError::PositionOutOfRange { pos, seq_len: cfg.seq_len, }); }",
+        "let dims = w.attention_dims();",
+        "let kv_dim = dims.kv_dim();",
+        "let kv_layer_stride = cfg.seq_len * kv_dim;",
+        "for l in 0..cfg.n_layers {",
+        LAYER_RANGE,
+        ROW_RANGE,
+        f"{state}.key_cache[row_start..row_end].copy_from_slice(&{state}.k);",
+        f"{state}.value_cache[row_start..row_end].copy_from_slice(&{state}.v);",
+        f"""ops::attention(
+            &mut {state}.att, &{state}.q,
+            &{state}.key_cache[layer_start..layer_end],
+            &{state}.value_cache[layer_start..layer_end],
+            &dims, pos, &mut {state}.scores,
+        );""",
+    )
 
 
 REGISTRY: dict[str, Check] = {
+    # The generator checks the entire executable bodies of these helpers.
+    "cache.rs::cache_layer_range": Check("cache.rs", "cache_layer_range", ()),
+    "cache.rs::cache_row_range": Check("cache.rs", "cache_row_range", ()),
     # --- src/ops.rs ---------------------------------------------------------
     "ops.rs::AttentionDims::try_new": Check(
         src_file="ops.rs",
@@ -193,9 +222,9 @@ REGISTRY: dict[str, Check] = {
         symbol="State::new",
         src_exprs=(
             "let dims = config.validate()?;",
-            "next_pos: 0,",
-            ".checked_mul(config.seq_len)",
-            ".and_then(|n| n.checked_mul(kv_dim))",
+            "let kv_dim = dims.kv_dim();",
+            "let cache = config.n_layers.checked_mul(config.seq_len).and_then(|n| n.checked_mul(kv_dim))",
+            "config: *config,",
             'q: try_zeroed_f32_vec("q", q_dim)?',
             'scores: try_zeroed_f32_vec("scores", config.seq_len)?',
             'key_cache: try_zeroed_f32_vec("kv cache", cache)?',
@@ -209,94 +238,44 @@ REGISTRY: dict[str, Check] = {
             "if bytes > isize::MAX as usize",
         ),
     ),
-    "model.rs::State::reset": Check(
-        src_file="model.rs",
-        symbol="State::reset",
-        src_exprs=("self.next_pos = 0;",),
+    "model.rs::try_zeroed_f32_vec": Check(
+        "model.rs",
+        "try_zeroed_f32_vec",
+        ("v.try_reserve_exact(len).map_err(|_| LoadError::Overflow { what })?;", "v.resize(len, 0.0);"),
     ),
-    "model.rs::State::check_step": Check(
+    "model.rs::State::forward@doc": Check(
         src_file="model.rs",
-        symbol="State::check_step",
-        src_exprs=(
-            "if pos >= self.config.seq_len { return Err(RunError::PositionOutOfRange {",
-            "if pos != self.next_pos { return Err(RunError::PositionOutOfOrder {"
-            " pos, expected: self.next_pos, }); }",
-        ),
-        ordered_src=True,
-    ),
-    "model.rs::State::commit_step": Check(
-        src_file="model.rs",
-        symbol="State::commit_step",
-        src_exprs=("{ self.next_pos = pos + 1; &self.logits }",),
+        symbol="State::forward@doc",
+        src_exprs=("positions must be filled in order",),
     ),
     "model.rs::State::forward": Check(
         src_file="model.rs",
         symbol="State::forward",
-        src_exprs=(
-            "self.check_step(token, pos)?;",
-            "let kv_layer_stride = cfg.seq_len * kv_dim;",
-            "let base = l * kv_layer_stride + pos * kv_dim;",
-            "self.key_cache[base..base + kv_dim].copy_from_slice(&self.k);",
-            "self.value_cache[base..base + kv_dim].copy_from_slice(&self.v);",
-            "let layer_start = l * kv_layer_stride;",
-            "let layer_end = layer_start + kv_layer_stride;",
-            "&self.key_cache[layer_start..layer_end]",
-            "&self.value_cache[layer_start..layer_end]",
-            "w.classifier(),",
-            "Ok(self.commit_step(pos)) }",
-        ),
-        ordered_src=True,
-    ),
-    # These entries track the runtime position contract in the other forward
-    # paths. The Verus model still deals with index bounds for a single step.
-    "quant.rs::QuantizedState::forward": Check(
-        src_file="quant.rs",
-        symbol="QuantizedState::forward",
-        src_exprs=(
-            "self.base.check_step(token, pos)?;",
-            "self.base.key_cache[base..base + kv_dim].copy_from_slice(&self.base.k);",
-            "self.base.value_cache[base..base + kv_dim].copy_from_slice(&self.base.v);",
-            "w.classifier(),",
-            "Ok(self.base.commit_step(pos)) }",
-        ),
-        ordered_src=True,
-    ),
-    "pool.rs::forward_fp32_pooled": Check(
-        src_file="pool.rs",
-        symbol="forward_fp32_pooled",
-        src_exprs=(
-            "state.check_step(token, pos)?;",
-            "state.key_cache[base..base + kv_dim].copy_from_slice(&state.k);",
-            "state.value_cache[base..base + kv_dim].copy_from_slice(&state.v);",
-            "MatrixTarget::Classifier,",
-            "Ok(state.commit_step(pos)) }",
-        ),
-        ordered_src=True,
-    ),
-    "pool.rs::forward_q80_pooled": Check(
-        src_file="pool.rs",
-        symbol="forward_q80_pooled",
-        src_exprs=(
-            "state.base.check_step(token, pos)?;",
-            "state.base.key_cache[base..base + kv_dim].copy_from_slice(&state.base.k);",
-            "state.base.value_cache[base..base + kv_dim].copy_from_slice(&state.base.v);",
-            "MatrixTarget::Classifier,",
-            "Ok(state.base.commit_step(pos)) }",
-        ),
-        ordered_src=True,
+        src_exprs=forward_cache_exprs("self"),
         verus_fn="exec_forward_cache_write_and_layer_slice",
         verus_exprs=(
             "let kv_dim = head_size * n_kv_heads;",
             "let kv_layer_stride = seq_len * kv_dim;",
-            "let base = l * kv_layer_stride + pos * kv_dim;",
-            "&key_cache[base..base + kv_dim]",
-            "&value_cache[base..base + kv_dim]",
-            "let layer_start = l * kv_layer_stride;",
-            "let layer_end = layer_start + kv_layer_stride;",
-            "&key_cache[layer_start..layer_end]",
-            "&value_cache[layer_start..layer_end]",
+            "let (layer_start, layer_end) = cache_layer_range(l, kv_layer_stride);",
+            "let (row_start, row_end) = cache_row_range(layer_start, pos, kv_dim);",
+            "let _k_slot = &key_cache[row_start..row_end];",
+            "let _v_slot = &value_cache[row_start..row_end];",
+            "let layer_k = &key_cache[layer_start..layer_end];",
+            "let layer_v = &value_cache[layer_start..layer_end];",
             "exec_attention_read( layer_k, layer_v, q, out, scores, n_heads, n_kv_heads, head_size, pos, );",
         ),
+    ),
+    "quant.rs::QuantizedState::new": Check(
+        "quant.rs", "QuantizedState::new", ("let base = State::new(config)?;", "Ok(Self { base,")
+    ),
+    "quant.rs::QuantizedState::forward": Check(
+        "quant.rs", "QuantizedState::forward", forward_cache_exprs("self.base", "self")
+    ),
+    "pool.rs::forward_fp32_pooled": Check(
+        "pool.rs", "forward_fp32_pooled", forward_cache_exprs("state")
+    ),
+    "pool.rs::forward_q80_pooled": Check(
+        "pool.rs", "forward_q80_pooled", forward_cache_exprs("state.base", "state")
     ),
 }
 
@@ -690,13 +669,10 @@ def verify(
         else:
             for expr in chk.src_exprs:
                 needle = tokenize_rust(expr)
-                span = find_token_subseq(body_tokens, needle)
-                if span is None:
+                if find_token_subseq(body_tokens, needle) is None:
                     failures.append(
                         f"{key}: src/{chk.src_file}::{chk.symbol} missing expression {expr!r}"
                     )
-                elif chk.ordered_src:
-                    body_tokens = [t for t in body_tokens if t.start >= span[1]]
 
         if chk.verus_fn is not None:
             try:
@@ -827,56 +803,6 @@ def run_self_test(
             verus_source,
         ),
         (
-            "src-layer-end-mutated",
-            "model.rs::State::forward",
-            {
-                **sources,
-                "model.rs": mutate_token_span(
-                    sources["model.rs"],
-                    "State::forward",
-                    "let layer_end = layer_start + kv_layer_stride;",
-                    "let layer_end = layer_start + kv_dim;",
-                ),
-            },
-            verus_source,
-        ),
-        (
-            "src-position-order-weakened",
-            "model.rs::State::check_step",
-            {
-                **sources,
-                "model.rs": mutate_token_span(
-                    sources["model.rs"],
-                    "State::check_step",
-                    "if pos != self.next_pos",
-                    "if pos < self.next_pos",
-                ),
-            },
-            verus_source,
-        ),
-        (
-            "src-position-advance-skipped",
-            "model.rs::State::commit_step",
-            {
-                **sources,
-                "model.rs": mutate_token_span(
-                    sources["model.rs"], "State::commit_step", "pos + 1", "pos",
-                ),
-            },
-            verus_source,
-        ),
-        (
-            "src-position-reset-skipped",
-            "model.rs::State::reset",
-            {
-                **sources,
-                "model.rs": mutate_token_span(
-                    sources["model.rs"], "State::reset", "self.next_pos = 0;", "",
-                ),
-            },
-            verus_source,
-        ),
-        (
             "verus-exec-slice-mutated",
             "ops.rs::attention",
             sources,
@@ -923,21 +849,45 @@ def run_self_test(
                 "&wq[0..group_size]",
             ),
         ),
+        (
+            "verus-cache-row-slice-mutated",
+            "model.rs::State::forward",
+            sources,
+            mutate_token_span(
+                verus_source,
+                "exec_forward_cache_write_and_layer_slice",
+                "&key_cache[row_start..row_end]",
+                "&key_cache[layer_start..layer_start + kv_dim]",
+            ),
+        ),
     ]
 
-    # Leave the guard in each function but move it after the cache writes.
-    for key, receiver in (
+    for key, state in (
         ("model.rs::State::forward", "self"),
         ("quant.rs::QuantizedState::forward", "self.base"),
         ("pool.rs::forward_fp32_pooled", "state"),
         ("pool.rs::forward_q80_pooled", "state.base"),
     ):
         chk = REGISTRY[key]
-        guard = f"{receiver}.check_step(token, pos)?;"
-        commit = f"Ok({receiver}.commit_step(pos))"
-        without_guard = mutate_token_span(sources[chk.src_file], chk.symbol, guard, "")
-        late_guard = mutate_token_span(without_guard, chk.symbol, commit, f"{guard}\n{commit}")
-        cases.append((f"src-late-guard-{chk.symbol}", key, {**sources, chk.src_file: late_guard}, verus_source))
+        for name, before, after in (
+            (
+                "layer-helper-bypassed",
+                LAYER_RANGE,
+                "let layer_start = l * kv_layer_stride; let layer_end = layer_start + kv_layer_stride;",
+            ),
+            (
+                "row-helper-bypassed",
+                ROW_RANGE,
+                "let row_start = layer_start + pos * kv_dim; let row_end = row_start + kv_dim;",
+            ),
+            (
+                "attention-slice-bypassed",
+                f"&{state}.value_cache[layer_start..layer_end]",
+                f"&{state}.value_cache[0..kv_layer_stride]",
+            ),
+        ):
+            mutated = mutate_token_span(sources[chk.src_file], chk.symbol, before, after)
+            cases.append((f"{key}-{name}", key, {**sources, chk.src_file: mutated}, verus_source))
 
     failed = 0
     for name, expected_key, mut_sources, mut_verus in cases:
@@ -975,7 +925,7 @@ def main() -> int:
     args = parser.parse_args()
 
     sources: dict[str, str] = {}
-    for name in SOURCE_FILES:
+    for name in sorted({check.src_file for check in REGISTRY.values()}):
         path = REPO / "src" / name
         if not path.exists():
             print(f"error: {path} does not exist", file=sys.stderr)

@@ -7,7 +7,7 @@
 //! proofinfer model.bin --tokens 1,450,2462 --dump-logits out.f32
 //! ```
 //!
-//! The first is interactive greedy generation. The second is the mode the
+//! The first streams text generation. The second is the mode the
 //! differential harness uses: run an exact token sequence at positions `0..n`
 //! and optionally write every step's logits as raw little-endian `f32`, one row
 //! per position. The second mode deliberately does not load a tokenizer, so the
@@ -17,8 +17,7 @@
 //! # Why a hand-written parser
 //!
 //! `clap` is the obvious choice and it is exactly what this crate does not
-//! have. The argument grammar here is six flags, all of which take a value.
-//! Writing the loop by hand costs about eighty lines and keeps `Cargo.lock` at
+//! have. Writing the loop by hand keeps `Cargo.lock` at
 //! one package, which is the project's headline constraint. It also means an
 //! unknown flag is a normal `Err` with a usage message rather than something
 //! that has to be configured to be an error.
@@ -31,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use proofinfer::model::{self, SampleConfig, State};
+use proofinfer::model::{self, Config, RunError, SampleConfig, State};
 use proofinfer::pool;
 use proofinfer::quant::{self, Checkpoint, QuantizedState};
 use proofinfer::tokenizer::Tokenizer;
@@ -40,20 +39,21 @@ const USAGE: &str = "\
 proofinfer - a dependency-free Llama inference engine
 
 USAGE:
-    proofinfer <model.bin> -z <tokenizer.bin> -i <text> -n <count> [OPTIONS]
+    proofinfer <model.bin> -z <tokenizer.bin> -i <text> [-n <count>] [OPTIONS]
     proofinfer <model.bin> --tokens <t0,t1,...> [--dump-logits <out.f32>] [--threads <count>]
 
 MODES:
-    With -i/--input, the text is tokenised and up to <count> tokens are
-    streamed to stdout. Decoding is greedy by default (--temp 0), matching
-    run.c byte-for-byte. Tokens per second is reported on stderr.
+    With -i/--input, stdout receives the decoded prompt, up to <count> new
+    tokens, and a final newline. The prompt plus <count> must fit the model's
+    context. Decoding is greedy by default (--temp 0). Generated BOS stops
+    generation. EOS is silent and counts toward <count>. Timing goes to stderr.
 
     With --tokens, exactly those token ids are run at positions 0, 1, ... with
-    no tokenisation and no sampling. This is the mode the differential test
-    harness uses.
+    no tokenisation, sampling, or stdout. This is the mode the differential
+    test harness uses.
 
 OPTIONS:
-    -z, --tokenizer <path>    BPE vocabulary (tokenizer.bin)
+    -z, --tokenizer <path>    BPE vocabulary with the model's token ids
     -i, --input <text>        prompt text
     -n, --num-tokens <count>  tokens to generate (default 256)
     -t, --threads <count>     worker threads for matmul (default 1)
@@ -323,6 +323,26 @@ fn handle_stdout_io(res: io::Result<()>) -> Result<bool, Box<dyn Error>> {
     }
 }
 
+/// Validate the requested context and every input ID before opening an output.
+fn validate_tokens(cfg: &Config, tokens: &[u32], new_tokens: usize) -> Result<(), RunError> {
+    let requested = tokens.len().saturating_add(new_tokens);
+    if requested > cfg.seq_len {
+        return Err(RunError::TooManyTokens {
+            requested,
+            seq_len: cfg.seq_len,
+        });
+    }
+    for &token in tokens {
+        if token as usize >= cfg.vocab_size {
+            return Err(RunError::TokenOutOfRange {
+                token,
+                vocab_size: cfg.vocab_size,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn run(argv: &[String]) -> Result<ExitCode, Box<dyn Error>> {
     let args = match parse_args(argv)? {
         Action::Help => {
@@ -367,12 +387,7 @@ fn run(argv: &[String]) -> Result<ExitCode, Box<dyn Error>> {
     match &args.tokens {
         // --- exact-token mode ---------------------------------------------
         Some(tokens) => {
-            if tokens.len() > cfg.seq_len {
-                return Err(Box::new(model::RunError::TooManyTokens {
-                    requested: tokens.len(),
-                    seq_len: cfg.seq_len,
-                }));
-            }
+            validate_tokens(&cfg, tokens, 0)?;
             let mut dump = match &args.dump_logits {
                 Some(path) => Some(BufWriter::new(create_file(path)?)),
                 None => None,
@@ -454,7 +469,14 @@ fn run(argv: &[String]) -> Result<ExitCode, Box<dyn Error>> {
                 .tokenizer
                 .as_ref()
                 .ok_or_else(|| usage_err("-z/--tokenizer is required when generating"))?;
-            let tokenizer = Tokenizer::load(tokenizer_path)?;
+            let tokenizer = Tokenizer::load_with_vocab_size(tokenizer_path, cfg.vocab_size)
+                .map_err(|err| {
+                    CliError(format!(
+                        "tokenizer {} (expected {} records from checkpoint): {err}",
+                        tokenizer_path.display(),
+                        cfg.vocab_size,
+                    ))
+                })?;
             let text = args
                 .input
                 .as_deref()
@@ -465,8 +487,9 @@ fn run(argv: &[String]) -> Result<ExitCode, Box<dyn Error>> {
             // a fresh word.
             let prompt = tokenizer.encode(text, true, false);
             if prompt.is_empty() {
-                return Err(Box::new(model::RunError::EmptyPrompt));
+                return Err(Box::new(RunError::EmptyPrompt));
             }
+            validate_tokens(&cfg, &prompt, args.num_tokens)?;
             eprintln!(
                 "prompt: {} tokens, generating {}",
                 prompt.len(),

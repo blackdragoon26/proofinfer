@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! i32  max_token_length
-//! repeat 32000 times:
+//! repeat vocab_size times (32000 for Llama 2):
 //!     f32 score
 //!     i32 length
 //!     length raw bytes
@@ -123,13 +123,18 @@ impl fmt::Debug for Tokenizer {
 }
 
 impl Tokenizer {
-    /// Load a vocabulary from disk.
+    /// Load a standard 32,000-record Llama 2 vocabulary from disk.
     pub fn load(path: &Path) -> Result<Self, TokenizerError> {
+        Self::load_with_vocab_size(path, LLAMA2_VOCAB_SIZE)
+    }
+
+    /// Load exactly the number of vocabulary records declared by a model.
+    pub fn load_with_vocab_size(path: &Path, vocab_size: usize) -> Result<Self, TokenizerError> {
         let data = std::fs::read(path).map_err(|e| TokenizerError::Io {
             path: path.display().to_string(),
             msg: e.to_string(),
         })?;
-        Self::from_bytes(&data, LLAMA2_VOCAB_SIZE)
+        Self::from_bytes(&data, vocab_size)
     }
 
     /// Parse a vocabulary from an in-memory buffer.

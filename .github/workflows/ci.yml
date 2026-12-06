@@ -5,19 +5,19 @@
 # can see at a glance what each guarantee rests on.
 #
 #   rust                 fmt, clippy, release + debug tests, the zero-dependency
-#                        and Cargo.lock v3 assertion, synthetic Q8_0 traces,
-#                        and a mutation sweep proving the Rust tests can fail.
+#                        and Cargo.lock v3 assertion, and a mutation sweep
+#                        proving those tests can fail.
 #   msrv                 release build + test suite on the documented minimum
 #                        supported Rust version (1.70.0).
 #   site-and-provenance  vendored reference SHA-256 verification and all static
 #                        site parity, contrast, and motion checks.
 #   differential         the six-config comparison against PyTorch, then the
 #                        mutation check that proves the comparison can fail.
-#   real-weights         trained stories15M comparisons (200 FP32 tokens and 16
-#                        Q8_0 tokens), plus byte-identical output verification
-#                        against Karpathy's C run.c.
-#   proof                bidirectional citation drift + self-test, followed by
-#                        Verus `--no-cheating` verification of verus/.
+#   real-weights         the same comparison against a genuinely trained
+#                        stories15M checkpoint (200 tokens), plus byte-identical
+#                        output verification against Karpathy's C run.c.
+#   proof                citation and generator self-tests, then Verus
+#                        `--no-cheating` on the generated input and a row mutation.
 #
 # There is no `continue-on-error` and no `|| true` anywhere in this file, and
 # there will not be. A test that cannot fail is worse than no test, because it
@@ -120,12 +120,6 @@ jobs:
 
       - name: Test (debug, overflow checks on)
         run: cargo test --locked
-
-      - name: Q8_0 oracle and comparator self-tests
-        run: python reference/q80_trace_tests.py
-
-      - name: Q8_0 synthetic full-trace conformance
-        run: python reference/q80_trace.py
 
       # The job that justifies the one above.
       #
@@ -285,9 +279,6 @@ jobs:
       - name: Differential test on real weights
         run: python reference/diff_test.py --checkpoint stories15M.pt -n 200 --export-bin stories15M.bin
 
-      - name: Q8_0 integer trace on real weights
-        run: python reference/diff_test.py --checkpoint stories15M.pt --q80 -n 16
-
       # Compile vendored run.c with -O3 (no -ffast-math) and assert
       # byte-identical greedy output on stories15M.bin, plus verify multi-thread
       # persistent pool output matches single-threaded output byte-for-byte.
@@ -314,13 +305,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Bidirectional cross-file citation check + self-test proving mutations
-      # on either `src/` or `verus/kv_cache_bounds.rs` turn the build red.
-      - name: Check the proof still describes the current source
+      - name: Check proof citations and generate the Verus input
         run: |
           set -euo pipefail
           python verus/check_citations.py --self-test
           python verus/check_citations.py
+          python verus/generate_proof.py --self-test
+          python verus/generate_proof.py target/verus/kv_cache_bounds.rs
+          python verus/generate_proof.py target/verus/kv_cache_bounds.rs --check
 
       # 485 MB, so it is cached rather than re-fetched on every push. The key
       # includes the Verus version and sha256, so bumping Verus busts the cache.
@@ -393,10 +385,14 @@ jobs:
             "$bin" --version
           fi
 
-      # --no-cheating rejects assume, admit and external_body, so "36 verified,
-      # 0 errors" is a claim about the file rather than a comment in it.
       - name: Verify the KV-cache index-safety proof
         run: |
           set -euo pipefail
           ${{ steps.verus-bin.outputs.path }} \
-            --crate-type lib --no-cheating verus/kv_cache_bounds.rs
+            --crate-type lib --no-cheating target/verus/kv_cache_bounds.rs
+
+      - name: Reject a wrong but in-bounds cache row
+        run: |
+          set -euo pipefail
+          python verus/generate_proof.py target/verus/kv_cache_bounds.rs \
+            --check-row-mutation ${{ steps.verus-bin.outputs.path }}

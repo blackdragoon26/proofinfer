@@ -16,6 +16,7 @@ proofinfer/
   CONTEXT.md                 design notes: format, forward pass, gotchas, TCB
   src/
     lib.rs                   module map
+    cache.rs                 layer and row ranges shared with the Verus proof input
     ops.rs                   kernels: rmsnorm, softmax, silu, matmul, Q8_0 quant/dot/matmul, RoPE, GQA
     model.rs                 config, hardened FP32 loader, State, forward, streaming/sampled generate
     quant.rs                 version 2 Q8_0 checkpoint loader, QuantizedState, auto-detected Checkpoint
@@ -29,19 +30,14 @@ proofinfer/
     tokenizer.rs             conformance to Meta's token vectors
   reference/
     diff_test.py             differential harness vs PyTorch (FP32 and Q8_0 v2)
-    q80_trace.py             serialized Q8_0 integer oracle and full causal trace comparison
-    q80_trace_tests.py       oracle and comparator self-tests
     mutation_check.py        proves the differential harness can fail
     mutation_check_tests.py  proves the Rust test suite can fail
     bench.py                 benchmark + byte-identity check
     check_provenance.py      verifies vendored llama2c sha256s + byte sizes
     requirements.txt         pinned CPU PyTorch/numpy CI dependencies
     llama2c/                 vendored UNMODIFIED from karpathy/llama2.c (MIT)
-  verus/                     Verus proof of KV-cache, weight-layer, and Q8_0 block/scale
-                             index safety (46 conditions, machine-checked; rendered
-                             to site/proof.html; see its README for the scope)
-                             plus check_citations.py, which checks 18 symbol-scoped
-                             expressions across both src/ and verus/
+  verus/                     Verus template, source generator, and citation checks
+                             for KV-cache, weight-layer, and Q8_0 index safety
   .github/workflows/ci.yml   six jobs, no `|| true`, no continue-on-error
 ```
 
@@ -105,33 +101,6 @@ the whole sequence at once, whereas `run.c` prints per token through
 `bench.py` and neither was findable from the differential test, which does not
 look at text at all.
 
-### KV-cache sequence state
-
-FP32 and Q8_0 use the same position counter in direct and pooled execution.
-`next_position()` is the length of the committed prefix, which starts at zero.
-
-| State or operation | Position contract |
-|---|---|
-| New or reset | Forward position zero. Reset discards the old prefix in constant time. |
-| Advancing | Forward the next position. A successful step commits that row for every layer and advances the counter once. |
-| Full | `next_position()` equals `seq_len`. Reset to start another sequence. |
-| Rejected step | An in-range gap, repeat or rewind returns `PositionOutOfOrder { pos, expected }`. Positions at or above `seq_len` return `PositionOutOfRange` for a valid token and compatible state. |
-
-An error returned by forward leaves the committed prefix and next position
-intact. The current forward errors reject the input before any cache writes.
-Retry a rejected token at the same next position with a valid ID. Each layer
-overwrites its current row before attention reads through that position, so
-rows outside the committed prefix can stay allocated across reset.
-
-The generation wrappers validate the sampling settings, the entire prompt,
-the prompt-plus-generation budget and state compatibility before resetting the
-state. They forward the full prompt from zero, even with a zero generation
-budget. A predicted BOS stops before delivery and forwarding. A callback
-returning `false` or an exhausted budget stops after delivery and before
-forwarding the last delivered token. A sampling error leaves any successful
-forwards committed. To continue manually after a callback or budget stop,
-forward the last delivered token at `next_position()`.
-
 ### Trusted computing base
 
 Stated plainly, because it is the honest answer to "how much do you actually
@@ -140,101 +109,40 @@ checkpoint parsing code, and the reference implementation being tested against.
 Everything above those is tested. Those are assumed, and the assumption is
 written down rather than implied.
 
-### What is formally verified, and what is not
+### KV-cache proof scope
 
-The first thing worth proving mechanically is **index safety of the KV-cache
-slicing in `forward`**: that for any `pos < seq_len` and any layer, every cache
-index computed in `ops::attention` and `State::forward` is in bounds.
+The cache range helpers in `src/cache.rs` compute the half-open ranges used
+by FP32 and Q8_0, in direct and pooled execution. The proof generator copies
+their signatures and executable bodies from the checkout and adds Verus
+contracts. The contracts require the exact endpoints and bounds for a whole
+layer and a token row. The cache-to-attention model calls those helpers and
+uses their postconditions to check the row slots and the layer slices it
+passes to attention.
 
-`verus/` contains a Verus development for exactly that, and it is
-**machine-checked**: Verus `0.2026.09.20.aef82ed` reports
-`46 verified, 0 errors` under `--no-cheating`, which rejects `assume`, `admit`
-and `external_body` outright. That is a real run, not a claim. The full proof
-write-up is rendered directly from `verus/README.md` to `site/proof.html`.
+The other executable fragments model checked cache sizing, the attention
+read and scratch windows, FP32 weight-layer slicing, and Q8_0 block and scale
+indexing. They operate on Rust slices so Verus checks indexing and `usize`
+overflow in the model. The scope and remaining assumptions are in
+[verus/README.md](../verus/README.md), rendered to `site/proof.html`.
 
-What is proved: the bounds of every KV-cache index expression for all shapes
-satisfying the loader's structural preconditions and all `pos < seq_len`; that
-those preconditions and `kv_dim <= dim <= usize::MAX` follow from the checks
-the loader actually performs; that `State::new`'s `checked_mul` and
-`isize::MAX` byte-capacity guard prevent cache-length overflow; that the
-composed `forward -> attention` layer-slice handoff satisfies `attention`'s
-preconditions; that `Weights::layer` is in bounds and overflow-free across all
-per-layer weight tensors; that the GQA mapping `h / kv_mul` lands in
-`0..n_kv_heads`; that Q8_0 quantized block and per-group scale slicing in
-`ops::matmul_q80` and `ops::dot_q80` is in bounds and overflow-free; and that
-the index arithmetic cannot overflow `usize`. The real slice expressions are
-transcribed into `exec fn`s operating on actual `&Vec<f32>`, `&[f32]`, and
-`&[i8]` slices, so Verus discharges genuine slice-indexing obligations rather
-than assertions about symbolic expressions.
+#### Source correspondence
 
-#### Keeping the proof honest
-
-A green Verus run is not enough on its own, because the proof verifies a
-*model*. If someone changed `h / kv_mul` in `ops.rs`, the proof would keep
-verifying, faithfully, about code that no longer exists — and the green tick
-would be actively misleading.
-
-So `verus/check_citations.py` checks the link in both directions. Every symbol
-the proof and its README cite (`ops.rs::attention`, `model.rs::State::forward`,
-etc.) is resolved in `src/` via a Rust tokenizer (skipping `//` and nested
-`/* ... */` comments, treating string literals as atomic tokens so string
-contents cannot satisfy code checks, and matching on full token boundaries) and
-checked for every required expression — including full lower and upper slice
-bounds and `checked_mul` chains. Paired entries are checked against the
-`exec_*` bodies in `verus/kv_cache_bounds.rs` too, so weakening the Verus side
-fails just like drifting `src/`. Prose<->registry coverage is bidirectional,
-and `--self-test` runs in-memory mutations across both files in CI. Stdlib
-only, so it costs nothing.
-
-What it still does not check is semantic equivalence across un-cited code. An
-edit that preserves a cited expression's text while changing how its inputs are
-initialized elsewhere would pass, as would a gap in which expressions were
-transcribed at all. It is a cross-file syntactic tripwire on the likely
-accidents, not a proof of correspondence.
-
-#### What is **not** proved
-
-`verus/README.md` lists eleven items; these are the two that matter most:
-
-1. **It is a proof about a transcription, not about the crate.** `src/ops.rs`
-   and `src/model.rs` contain no `verus!` macro and are not compiled by Verus.
-   The citation check above narrows how far this can go wrong; it does not
-   close it.
-2. **Bounds safety does not catch wrong-but-in-bounds bugs.** Mutant #3
-   (`h / kv_mul` -> `h % n_kv_heads`) is also in range and sails straight
-   through. That is the boundary between what a verifier can say and what only
-   the differential test can say, and the proof file says so itself.
+`verus/check_citations.py` checks the call sites in all four forward paths.
+It resolves Rust symbols and requires the exact tokens for the config and
+position guards, helper arguments, cache writes, and complete attention call.
+It also checks the cited expressions in the remaining transcribed fragments.
+The self-tests bypass each helper and redirect the layer slice in every
+forward path. This is a syntactic check. Preserving the cited tokens while
+changing surrounding control flow can still change what the runtime does.
 
 #### Running the proof
 
-The `proof` CI job fetches the prebuilt Verus release, verifies it against the
-sha256 GitHub publishes for that asset, installs the toolchain Verus asks for
-(it prints the exact `rustup install` line, which the job parses rather than
-hardcoding a version), and runs the verifier. Verus is not a dependency of
-this crate and is not vendored.
-
-That job was executed, not just reasoned about. Its steps were run verbatim in
-an emulated **x86_64 Linux** container — the same architecture and OS family as
-GitHub's `ubuntu-latest` — and produced:
-
-```
---- 2. Fetch and unpack Verus (x86-linux) ---
--rw-r--r-- 1 root root 485678212 verus.zip
-verus.zip: OK                      # sha256 matched the pinned digest
-unpacked: 1.6G
---- 3. Locate the Verus binary ---
-Found Verus at verus-dist/verus-x86-linux/verus
---- 4. Install the toolchain Verus requires ---
-verus: required rust toolchain 1.98.1-x86_64-unknown-linux-gnu not found
-  rustup install 1.98.1-x86_64-unknown-linux-gnu
-Verus requires: 1.98.1-x86_64-unknown-linux-gnu
---- 5. Verify the KV-cache, weight-layer, and Q8_0 index-safety proof ---
-verification results:: 46 verified, 0 errors
-```
-
-That run is also what justified the ANSI-colour fix in the toolchain-discovery
-step: on Linux the parse still had to strip the escape sequence to recover
-`1.98.1-x86_64-unknown-linux-gnu` from the same coloured error message.
+The `proof` job checks citations and generates the proof input, then runs
+the pinned Verus release with `--no-cheating`. The baseline must verify
+before the job runs a software-only mutation that redirects every write to
+the first row of its layer. CI requires a rejection at an exact-range
+postcondition. The previous transcribed model at `4c2df09` recorded
+`46 verified, 0 errors`. The generated input requires its own Verus run.
 
 All six GitHub Actions CI jobs (`rust`, `msrv`, `site-and-provenance`,
 `differential`, `real-weights`, and `proof`) run on GitHub-hosted
