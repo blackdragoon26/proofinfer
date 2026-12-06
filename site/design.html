@@ -41,6 +41,8 @@
     tokenizer.rs             conformance to Meta's token vectors
   reference/
     diff_test.py             differential harness vs PyTorch (FP32 and Q8_0 v2)
+    q80_trace.py             serialized Q8_0 integer oracle and full causal trace comparison
+    q80_trace_tests.py       oracle and comparator self-tests
     mutation_check.py        proves the differential harness can fail
     mutation_check_tests.py  proves the Rust test suite can fail
     bench.py                 benchmark + byte-identity check

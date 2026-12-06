@@ -24,7 +24,7 @@
 <p><a href="https://github.com/blackdragoon26/proofinfer/blob/main/README.md">Back to the README</a></p>
 
 <h3>Results</h3>
-<p>All numbers below were produced by the commands in this file on the machine measured in <a href="https://github.com/blackdragoon26/proofinfer/blob/main/docs/performance.md">performance.md</a>. Nothing here is quoted from anywhere else.</p>
+<p>The earlier FP32 and mutation results were produced on the machine documented in <a href="https://github.com/blackdragoon26/proofinfer/blob/main/docs/performance.md">performance.md</a>. The Q8_0 full-trace fixture results below are software-only results from local runs of the Rust CLI and the integer oracle.</p>
 
 <h4>Differential test, random weights</h4>
 <p><code>python reference/diff_test.py</code> — pass requires <code>|err| &lt;= 1e-4 + 1e-4*|ref|</code> at <em>every</em> logit and argmax agreement at <em>every</em> position.</p>
@@ -44,6 +44,27 @@
 
 <p><code>max|ref|</code> is printed on purpose. It is the evidence that the weights were re-randomised: llama2.c initialises matrices with <code>std=0.02</code>, which makes the logits nearly flat, and a flat output lets a whole family of genuinely wrong implementations land inside the tolerance. A max logit of ~5 rather than ~1e-3 means the test is measuring the arithmetic and not the tolerance.</p>
 
+<h4>Q8_0 conformance and distribution checks</h4>
+<pre><code class="lang-sh">cargo build --release --locked
+python3 reference/q80_trace_tests.py
+python3 reference/q80_trace.py
+python3 reference/diff_test.py --q80</code></pre>
+
+<p>The standard-library oracle reads the v2 file's signed weights and serialized FP32 group scales. It sums signed products with Python integers, then rounds to FP32 when converting the group sum, after multiplication by each scale (weight first, activation second), and on each addition in group order. It evaluates the whole sequence one layer at a time with explicit causal prefixes. RMSNorm, RoPE, and attention use independent floating-point reductions with FP32 outputs.</p>
+
+<p>The synthetic fixtures have four groups per model-width row, distinct group scales across layers, and four query heads sharing two KV heads. The untied fixture uses a non-power-of-two group size of 12. Both traces fill the entire context, including the final position. Every logit must satisfy <code>|got - ref| &lt;= 1e-5 + 1e-5*|ref|</code> and every argmax must agree. The fixture gate also requires a minimum reference top-1 margin of <code>0.05</code> and a minimum distance of <code>5e-5</code> from a half-integer at every scaled activation before rounding. The latter keeps small floating-point differences from changing which activation integers the gate compares.</p>
+
+<table>
+<thead><tr><th>fixture</th><th>seed</th><th>layers</th><th>group</th><th>positions / top-1 agreements</th><th>max absolute error</th><th>min top-1 margin</th><th>min rounding distance</th></tr></thead>
+<tbody>
+<tr><td><code>tied-gqa</code></td><td>1235</td><td>2</td><td>8</td><td>16 / 16</td><td>2.38e-7</td><td>0.152</td><td>1.66e-4</td></tr>
+<tr><td><code>untied-gqa</code></td><td>1293</td><td>3</td><td>12</td><td>19 / 19</td><td>3.58e-7</td><td>0.196</td><td>1.34e-4</td></tr>
+</tbody></table>
+
+<p>The comparator self-tests use simulated errors. They verify that positive rescaling after position zero preserves rank and cosine while failing the elementwise gate, and that changing only the final row also fails. Failure output identifies the first divergent position and logit and reports the worst absolute error and tolerance ratio.</p>
+
+<p>The six batched PyTorch cases use dequantized operands and float linear layers. They retain the position-zero absolute bound of <code>1e-4</code>, minimum per-position cosine of <code>0.999</code>, and at least 95% top-1 agreement across the trace. This checks the distribution on a broader set of weights where small rounding differences can cross a quantization boundary.</p>
+
 <h4>Differential test, real weights</h4>
 <p><code>python reference/diff_test.py --checkpoint stories15M.pt -n 200</code></p>
 
@@ -54,6 +75,11 @@
 </tbody></table>
 
 <p>The 200-token sequence is chosen by the <em>reference</em> greedy decoder, so the engine is being compared on a sequence an independent implementation produced.</p>
+
+<h4>Q8_0 trace on real weights</h4>
+<pre><code class="lang-sh">python3 reference/diff_test.py --checkpoint stories15M.pt --q80 -n 16</code></pre>
+
+<p>The CPU real-weights job exports v2 with the vendored exporter and feeds the same BOS-started FP32 PyTorch greedy trace to the integer oracle and Rust. The Q8_0 command is limited to 32 positions and CI uses 16. Every logit must satisfy <code>|got - ref| &lt;= 0.25 + 0.025*|ref|</code>. The wider budget allows for activation quantization ties and their effects on the causal trace in trained weights. The report includes the SHA-256 of the source checkpoint and v2 export, the actual group size, token IDs, per-position errors and top-1 margins from both implementations, and the worst positions. Top-1 agreement for the trained trace is reported separately from the elementwise pass criterion.</p>
 
 <h4>Mutation check</h4>
 <p><code>python reference/mutation_check.py</code></p>
@@ -117,7 +143,8 @@
 <table>
 <thead><tr><th>check</th><th>how it was shown to fail</th></tr></thead>
 <tbody>
-<tr><td><code>diff_test.py</code> (6 FP32 + 6 Q8_0 configs)</td><td>10 injected bugs, <code>mutation_check.py</code>, 10/10 (requires a named <code>FAIL</code> config; crashes and harness errors are rejected)</td></tr>
+<tr><td><code>diff_test.py</code> (6 FP32 configs)</td><td>10 injected bugs, <code>mutation_check.py</code>, 10/10 (requires a named <code>FAIL</code> config; crashes and harness errors are rejected)</td></tr>
+<tr><td><code>q80_trace.py</code> (2 synthetic Q8_0 full-context fixtures)</td><td><code>q80_trace_tests.py</code> simulates later-row rescaling and a final-row-only error, and requires the comparator to reject both</td></tr>
 <tr><td><code>cargo test</code> (96 tests)</td><td>21 injected bugs, <code>mutation_check_tests.py</code>, 21/21 (requires <code>--no-run</code> compile success plus at least one <code>test ... FAILED</code>; syntax errors fail as <code>COMPILE_ERROR</code>)</td></tr>
 <tr><td>byte-identical greedy output</td><td>a RoPE-less mutant binary: <code>bench.py</code> reports <code>DIFFERENT</code> and exits 1; multi-thread <code>-t 4</code> output is also diffed against <code>-t 1</code> in CI</td></tr>
 <tr><td>zero-dependency &amp; lockfile v3 assertion</td><td>a <code>Cargo.lock</code> with a second package, with zero packages, naming another package, or upgraded past <code>version = 3</code> — all rejected</td></tr>

@@ -7,8 +7,9 @@ thing.
 The engine is the easy half. The rest is the evidence:
 
 - **Differential testing** against the PyTorch reference from
-  [karpathy/llama2.c](https://github.com/karpathy/llama2.c) — 6 configurations,
-  every logit at every position.
+  [karpathy/llama2.c](https://github.com/karpathy/llama2.c) across six
+  configurations, with a separate integer oracle that checks every Q8_0 logit
+  across two synthetic causal traces.
 - **Byte-identical output** against `run.c`, a third independent implementation
   in C.
 - **Mutation testing** on both halves of the suite, so neither the harness nor
@@ -22,10 +23,12 @@ Full detail, including how each check was shown to be able to fail, is in
 
 | | |
 |---|---|
-| Differential, 6 FP32 + 6 Q8_0 configs | 6/6 FP32 (max err 1.0e-5, 100% top-1) + 6/6 Q8_0 v2 |
-| Real `stories15M` weights | 200/200 top-1, max error 3.3e-5; Q8_0 v2 shrinks 58 MB to 17 MB |
+| PyTorch differential and Q8_0 distribution | 6/6 FP32 (max err 1.0e-5, 100% top-1) + 6/6 Q8_0 v2 |
+| Q8_0 synthetic full-trace conformance | 2/2 fixtures, 35/35 top-1, max error 3.58e-7 (software-only) |
+| Real `stories15M` FP32 weights | 200/200 top-1, max error 3.3e-5 |
+| `stories15M` export size | 17 MB Q8_0 v2, 58 MB FP32 |
 | Greedy output vs `run.c` | byte-identical at `-O3` and `-Ofast` (and `-t 1 == -t 4`) |
-| Mutation: differential harness | 10/10 caught |
+| Mutation of the FP32 differential path | 10/10 caught |
 | Mutation: Rust test suite | 21/21 caught |
 | Verus `--no-cheating` | 46 verified, 0 errors (KV-cache, `Weights::layer`, Q8_0 bounds) |
 | Rust tests | 96, green in debug **and** release (MSRV 1.70.0) |
@@ -66,13 +69,16 @@ PY
 
 Checks are grouped in three tiers matching `.github/workflows/ci.yml`:
 
-**Tier 1 — Rust, provenance, citations, static site (no extra downloads):**
+**Tier 1 — Rust, synthetic Q8_0, provenance, citations, and static site (no extra downloads)**
 
 ```sh
+cargo build --release --locked
 cargo fmt --all --check
 cargo clippy --all-targets --release -- -D warnings
 cargo test --release --locked
 cargo test --locked
+python3 reference/q80_trace_tests.py              # oracle and comparator self-tests
+python3 reference/q80_trace.py                    # 2/2 full-context Q8_0 traces
 python3 reference/mutation_check_tests.py          # 21/21 caught
 python3 reference/check_provenance.py              # 7/7 vendored sha256s
 python3 verus/check_citations.py --self-test && python3 verus/check_citations.py
@@ -89,9 +95,10 @@ python3 -m venv .venv
     --extra-index-url https://pypi.org/simple
 
 .venv/bin/python reference/diff_test.py            # 6/6 FP32 vs PyTorch
-.venv/bin/python reference/diff_test.py --q80      # 6/6 Q8_0 v2 vs PyTorch
+.venv/bin/python reference/diff_test.py --q80      # 6/6 Q8_0 distribution cases vs PyTorch
 .venv/bin/python reference/mutation_check.py       # 10/10 caught
 .venv/bin/python reference/diff_test.py --checkpoint stories15M.pt -n 200 --export-bin stories15M.bin
+.venv/bin/python reference/diff_test.py --checkpoint stories15M.pt --q80 -n 16
 cc -O3 -o run_O3 reference/llama2c/run.c -lm
 python3 reference/bench.py --model stories15M.bin --runs 1 --run-c ./run_O3
 ```

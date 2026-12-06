@@ -5,17 +5,17 @@
 # can see at a glance what each guarantee rests on.
 #
 #   rust                 fmt, clippy, release + debug tests, the zero-dependency
-#                        and Cargo.lock v3 assertion, and a mutation sweep
-#                        proving those tests can fail.
+#                        and Cargo.lock v3 assertion, synthetic Q8_0 traces,
+#                        and a mutation sweep proving the Rust tests can fail.
 #   msrv                 release build + test suite on the documented minimum
 #                        supported Rust version (1.70.0).
 #   site-and-provenance  vendored reference SHA-256 verification and all static
 #                        site parity, contrast, and motion checks.
 #   differential         the six-config comparison against PyTorch, then the
 #                        mutation check that proves the comparison can fail.
-#   real-weights         the same comparison against a genuinely trained
-#                        stories15M checkpoint (200 tokens), plus byte-identical
-#                        output verification against Karpathy's C run.c.
+#   real-weights         trained stories15M comparisons (200 FP32 tokens and 16
+#                        Q8_0 tokens), plus byte-identical output verification
+#                        against Karpathy's C run.c.
 #   proof                bidirectional citation drift + self-test, followed by
 #                        Verus `--no-cheating` verification of verus/.
 #
@@ -120,6 +120,12 @@ jobs:
 
       - name: Test (debug, overflow checks on)
         run: cargo test --locked
+
+      - name: Q8_0 oracle and comparator self-tests
+        run: python reference/q80_trace_tests.py
+
+      - name: Q8_0 synthetic full-trace conformance
+        run: python reference/q80_trace.py
 
       # The job that justifies the one above.
       #
@@ -278,6 +284,9 @@ jobs:
       # for the byte-identity check against C run.c below.
       - name: Differential test on real weights
         run: python reference/diff_test.py --checkpoint stories15M.pt -n 200 --export-bin stories15M.bin
+
+      - name: Q8_0 integer trace on real weights
+        run: python reference/diff_test.py --checkpoint stories15M.pt --q80 -n 16
 
       # Compile vendored run.c with -O3 (no -ffast-math) and assert
       # byte-identical greedy output on stories15M.bin, plus verify multi-thread

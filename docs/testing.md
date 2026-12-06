@@ -14,9 +14,10 @@ can actually fail.
 [Back to the README](../README.md)
 ### Results
 
-All numbers below were produced by the commands in this file on the machine
-measured in [performance.md](performance.md). Nothing here is quoted from
-anywhere else.
+The earlier FP32 and mutation results were produced on the machine documented
+in [performance.md](performance.md). The Q8_0 full-trace fixture results below
+are software-only results from local runs of the Rust CLI and the integer
+oracle.
 
 #### Differential test, random weights
 
@@ -42,6 +43,50 @@ logits nearly flat, and a flat output lets a whole family of genuinely wrong
 implementations land inside the tolerance. A max logit of ~5 rather than ~1e-3
 means the test is measuring the arithmetic and not the tolerance.
 
+#### Q8_0 conformance and distribution checks
+
+```sh
+cargo build --release --locked
+python3 reference/q80_trace_tests.py
+python3 reference/q80_trace.py
+python3 reference/diff_test.py --q80
+```
+
+The standard-library oracle reads the v2 file's signed weights and serialized
+FP32 group scales. It sums signed products with Python integers, then rounds
+to FP32 when converting the group sum, after multiplication by each scale
+(weight first, activation second), and on each addition in group order. It
+evaluates the whole sequence one layer at a time with explicit causal prefixes.
+RMSNorm, RoPE, and attention use independent floating-point reductions with
+FP32 outputs.
+
+The synthetic fixtures have four groups per model-width row, distinct group
+scales across layers, and four query heads sharing two KV heads. The untied
+fixture uses a non-power-of-two group size of 12. Both traces fill the entire
+context, including the final position. Every logit must satisfy
+`|got - ref| <= 1e-5 + 1e-5*|ref|` and every argmax must agree. The fixture gate
+also requires a minimum reference top-1 margin of `0.05` and a minimum
+distance of `5e-5` from a half-integer at every scaled activation before
+rounding. The latter keeps small floating-point differences from changing
+which activation integers the gate compares.
+
+| fixture | seed | layers | group | positions / top-1 agreements | max absolute error | min top-1 margin | min rounding distance |
+|---|---|---|---|---|---|---|---|
+| `tied-gqa` | 1235 | 2 | 8 | 16 / 16 | 2.38e-7 | 0.152 | 1.66e-4 |
+| `untied-gqa` | 1293 | 3 | 12 | 19 / 19 | 3.58e-7 | 0.196 | 1.34e-4 |
+
+The comparator self-tests use simulated errors. They verify that positive
+rescaling after position zero preserves rank and cosine while failing the
+elementwise gate, and that changing only the final row also fails. Failure
+output identifies the first divergent position and logit and reports the
+worst absolute error and tolerance ratio.
+
+The six batched PyTorch cases use dequantized operands and float linear
+layers. They retain the position-zero absolute bound of `1e-4`, minimum
+per-position cosine of `0.999`, and at least 95% top-1 agreement across the
+trace. This checks the distribution on a broader set of weights where small
+rounding differences can cross a quantization boundary.
+
 #### Differential test, real weights
 
 `python reference/diff_test.py --checkpoint stories15M.pt -n 200`
@@ -52,6 +97,22 @@ means the test is measuring the arithmetic and not the tolerance.
 
 The 200-token sequence is chosen by the *reference* greedy decoder, so the
 engine is being compared on a sequence an independent implementation produced.
+
+#### Q8_0 trace on real weights
+
+```sh
+python3 reference/diff_test.py --checkpoint stories15M.pt --q80 -n 16
+```
+
+The CPU real-weights job exports v2 with the vendored exporter and feeds the
+same BOS-started FP32 PyTorch greedy trace to the integer oracle and Rust.
+The Q8_0 command is limited to 32 positions and CI uses 16. Every logit must
+satisfy `|got - ref| <= 0.25 + 0.025*|ref|`. The wider budget allows for
+activation quantization ties and their effects on the causal trace in trained
+weights. The report includes the SHA-256 of the source checkpoint and v2
+export, the actual group size, token IDs, per-position errors and top-1 margins
+from both implementations, and the worst positions. Top-1 agreement for the
+trained trace is reported separately from the elementwise pass criterion.
 
 #### Mutation check
 
@@ -153,7 +214,8 @@ red. This is the inventory:
 
 | check | how it was shown to fail |
 |---|---|
-| `diff_test.py` (6 FP32 + 6 Q8_0 configs) | 10 injected bugs, `mutation_check.py`, 10/10 (requires a named `FAIL` config; crashes and harness errors are rejected) |
+| `diff_test.py` (6 FP32 configs) | 10 injected bugs, `mutation_check.py`, 10/10 (requires a named `FAIL` config; crashes and harness errors are rejected) |
+| `q80_trace.py` (2 synthetic Q8_0 full-context fixtures) | `q80_trace_tests.py` simulates later-row rescaling and a final-row-only error, and requires the comparator to reject both |
 | `cargo test` (96 tests) | 21 injected bugs, `mutation_check_tests.py`, 21/21 (requires `--no-run` compile success plus at least one `test ... FAILED`; syntax errors fail as `COMPILE_ERROR`) |
 | byte-identical greedy output | a RoPE-less mutant binary: `bench.py` reports `DIFFERENT` and exits 1; multi-thread `-t 4` output is also diffed against `-t 1` in CI |
 | zero-dependency & lockfile v3 assertion | a `Cargo.lock` with a second package, with zero packages, naming another package, or upgraded past `version = 3` — all rejected |
