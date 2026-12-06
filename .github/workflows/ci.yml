@@ -16,8 +16,8 @@
 #   real-weights         the same comparison against a genuinely trained
 #                        stories15M checkpoint (200 tokens), plus byte-identical
 #                        output verification against Karpathy's C run.c.
-#   proof                bidirectional citation drift + self-test, followed by
-#                        Verus `--no-cheating` verification of verus/.
+#   proof                citation and generator self-tests, then Verus
+#                        `--no-cheating` on the generated input and a row mutation.
 #
 # There is no `continue-on-error` and no `|| true` anywhere in this file, and
 # there will not be. A test that cannot fail is worse than no test, because it
@@ -305,13 +305,14 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Bidirectional cross-file citation check + self-test proving mutations
-      # on either `src/` or `verus/kv_cache_bounds.rs` turn the build red.
-      - name: Check the proof still describes the current source
+      - name: Check proof citations and generate the Verus input
         run: |
           set -euo pipefail
           python verus/check_citations.py --self-test
           python verus/check_citations.py
+          python verus/generate_proof.py --self-test
+          python verus/generate_proof.py target/verus/kv_cache_bounds.rs
+          python verus/generate_proof.py target/verus/kv_cache_bounds.rs --check
 
       # 485 MB, so it is cached rather than re-fetched on every push. The key
       # includes the Verus version and sha256, so bumping Verus busts the cache.
@@ -384,10 +385,14 @@ jobs:
             "$bin" --version
           fi
 
-      # --no-cheating rejects assume, admit and external_body, so "36 verified,
-      # 0 errors" is a claim about the file rather than a comment in it.
       - name: Verify the KV-cache index-safety proof
         run: |
           set -euo pipefail
           ${{ steps.verus-bin.outputs.path }} \
-            --crate-type lib --no-cheating verus/kv_cache_bounds.rs
+            --crate-type lib --no-cheating target/verus/kv_cache_bounds.rs
+
+      - name: Reject a wrong but in-bounds cache row
+        run: |
+          set -euo pipefail
+          python verus/generate_proof.py target/verus/kv_cache_bounds.rs \
+            --check-row-mutation ${{ steps.verus-bin.outputs.path }}

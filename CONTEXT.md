@@ -256,15 +256,10 @@ Everything above those is tested; those are assumed and stated.
    mutation check.)
 7. What would you verify first in Verus or Lean, and what is the property?
    (Index safety of the KV-cache slicing in `forward` for any `pos < seq_len`.)
-   This one is no longer hypothetical: `verus/` proves it (plus `State::new`'s
-   checked cache-size guard, the composed `forward -> attention` layer-slice
-   handoff, and parametric `Weights::layer` bounds) — 36 conditions, all
-   discharged by Verus under `--no-cheating`. What it does *not* do is verify
-   the crate. It is a model of the indexing arithmetic whose correspondence to
-   `src/ops.rs` and `src/model.rs` is a human transcription, and a refactor
-   would leave it verifying a description of code that no longer exists. That
-   edge is now partly blunted: `verus/check_citations.py` checks, in CI, that
-   every symbol the proof cites still holds the exact normalized expressions in
-   both `src/` and `verus/kv_cache_bounds.rs`, and its `--self-test` verifies
-   mutations on either side are rejected.
+   The Verus development takes the cache layer and row helpers directly from
+   `src/cache.rs` and checks exact ranges. A composition model links those
+   ranges to attention. The cache allocation and other executable fragments
+   use transcribed code. The citation checker covers those fragments and the
+   four forward call sites, including both pooled paths. See
+   [verus/README.md](verus/README.md) for the proof scope and how to run it.
 8. What is in the TCB?

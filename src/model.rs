@@ -759,15 +759,12 @@ impl State {
             ops::rope(&mut self.k, dims.n_kv_heads, dims.head_size, pos);
 
             // Append this position's k and v to the cache for this layer.
-            let base = l * kv_layer_stride + pos * kv_dim;
-            self.key_cache[base..base + kv_dim].copy_from_slice(&self.k);
-            self.value_cache[base..base + kv_dim].copy_from_slice(&self.v);
+            let (layer_start, layer_end) = crate::cache::cache_layer_range(l, kv_layer_stride);
+            let (row_start, row_end) = crate::cache::cache_row_range(layer_start, pos, kv_dim);
+            self.key_cache[row_start..row_end].copy_from_slice(&self.k);
+            self.value_cache[row_start..row_end].copy_from_slice(&self.v);
 
-            // Attend over exactly the rows written so far. The cache slice is
-            // the whole layer; `attention` only reads the first `pos + 1` rows,
-            // so the rest being stale is harmless.
-            let layer_start = l * kv_layer_stride;
-            let layer_end = layer_start + kv_layer_stride;
+            // Pass the whole layer. Attention reads only rows 0 through pos.
             ops::attention(
                 &mut self.att,
                 &self.q,

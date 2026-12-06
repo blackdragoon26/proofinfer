@@ -413,12 +413,11 @@ pub fn forward_fp32_pooled<'s>(
         ops::rope(&mut state.q, dims.n_heads, dims.head_size, pos);
         ops::rope(&mut state.k, dims.n_kv_heads, dims.head_size, pos);
 
-        let base = l * kv_layer_stride + pos * kv_dim;
-        state.key_cache[base..base + kv_dim].copy_from_slice(&state.k);
-        state.value_cache[base..base + kv_dim].copy_from_slice(&state.v);
+        let (layer_start, layer_end) = crate::cache::cache_layer_range(l, kv_layer_stride);
+        let (row_start, row_end) = crate::cache::cache_row_range(layer_start, pos, kv_dim);
+        state.key_cache[row_start..row_end].copy_from_slice(&state.k);
+        state.value_cache[row_start..row_end].copy_from_slice(&state.v);
 
-        let layer_start = l * kv_layer_stride;
-        let layer_end = layer_start + kv_layer_stride;
         ops::attention(
             &mut state.att,
             &state.q,
@@ -571,12 +570,11 @@ pub fn forward_q80_pooled<'s>(
         ops::rope(&mut state.base.q, dims.n_heads, dims.head_size, pos);
         ops::rope(&mut state.base.k, dims.n_kv_heads, dims.head_size, pos);
 
-        let base = l * kv_layer_stride + pos * kv_dim;
-        state.base.key_cache[base..base + kv_dim].copy_from_slice(&state.base.k);
-        state.base.value_cache[base..base + kv_dim].copy_from_slice(&state.base.v);
+        let (layer_start, layer_end) = crate::cache::cache_layer_range(l, kv_layer_stride);
+        let (row_start, row_end) = crate::cache::cache_row_range(layer_start, pos, kv_dim);
+        state.base.key_cache[row_start..row_end].copy_from_slice(&state.base.k);
+        state.base.value_cache[row_start..row_end].copy_from_slice(&state.base.v);
 
-        let layer_start = l * kv_layer_stride;
-        let layer_end = layer_start + kv_layer_stride;
         ops::attention(
             &mut state.base.att,
             &state.base.q,

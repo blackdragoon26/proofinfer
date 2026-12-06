@@ -28,6 +28,7 @@
   CONTEXT.md                 design notes: format, forward pass, gotchas, TCB
   src/
     lib.rs                   module map
+    cache.rs                 layer and row ranges shared with the Verus proof input
     ops.rs                   kernels: rmsnorm, softmax, silu, matmul, Q8_0 quant/dot/matmul, RoPE, GQA
     model.rs                 config, hardened FP32 loader, State, forward, streaming/sampled generate
     quant.rs                 version 2 Q8_0 checkpoint loader, QuantizedState, auto-detected Checkpoint
@@ -47,11 +48,8 @@
     check_provenance.py      verifies vendored llama2c sha256s + byte sizes
     requirements.txt         pinned CPU PyTorch/numpy CI dependencies
     llama2c/                 vendored UNMODIFIED from karpathy/llama2.c (MIT)
-  verus/                     Verus proof of KV-cache, weight-layer, and Q8_0 block/scale
-                             index safety (46 conditions, machine-checked; rendered
-                             to site/proof.html; see its README for the scope)
-                             plus check_citations.py, which checks 13 symbol-scoped
-                             expressions across both src/ and verus/
+  verus/                     Verus template, source generator, and citation checks
+                             for KV-cache, weight-layer, and Q8_0 index safety
   .github/workflows/ci.yml   six jobs, no `|| true`, no continue-on-error</code></pre>
 
 <h3>Design decisions worth defending</h3>
@@ -81,47 +79,16 @@
 <h3>Trusted computing base</h3>
 <p>Stated plainly, because it is the honest answer to "how much do you actually trust this?": the Rust compiler and <code>std</code>, the f32 semantics of the CPU, the checkpoint parsing code, and the reference implementation being tested against. Everything above those is tested. Those are assumed, and the assumption is written down rather than implied.</p>
 
-<h3>What is formally verified, and what is not</h3>
-<p>The first thing worth proving mechanically is <strong>index safety of the KV-cache slicing in <code>forward</code></strong>: that for any <code>pos &lt; seq_len</code> and any layer, every cache index computed in <code>ops::attention</code> and <code>State::forward</code> is in bounds.</p>
+<h3>KV-cache proof scope</h3>
+<p>The cache range helpers in <code>src/cache.rs</code> compute the half-open ranges used by FP32 and Q8_0, in direct and pooled execution. The proof generator copies their signatures and executable bodies from the checkout and adds Verus contracts. The contracts require the exact endpoints and bounds for a whole layer and a token row. The cache-to-attention model calls those helpers and uses their postconditions to check the row slots and the layer slices it passes to attention.</p>
 
-<p><code>verus/</code> contains a Verus development for exactly that, and it is <strong>machine-checked</strong>: Verus <code>0.2026.09.20.aef82ed</code> reports <code>46 verified, 0 errors</code> under <code>--no-cheating</code>, which rejects <code>assume</code>, <code>admit</code> and <code>external_body</code> outright. That is a real run, not a claim. The full proof write-up is rendered directly from <code>verus/README.md</code> to <code>site/proof.html</code>.</p>
+<p>The other executable fragments model checked cache sizing, the attention read and scratch windows, FP32 weight-layer slicing, and Q8_0 block and scale indexing. They operate on Rust slices so Verus checks indexing and <code>usize</code> overflow in the model. The scope and remaining assumptions are in <a href="https://github.com/blackdragoon26/proofinfer/blob/main/verus/README.md">verus/README.md</a>, rendered to <code>site/proof.html</code>.</p>
 
-<p>What is proved: the bounds of every KV-cache index expression for all shapes satisfying the loader's structural preconditions and all <code>pos &lt; seq_len</code>; that those preconditions and <code>kv_dim &lt;= dim &lt;= usize::MAX</code> follow from the checks the loader actually performs; that <code>State::new</code>'s <code>checked_mul</code> and <code>isize::MAX</code> byte-capacity guard prevent cache-length overflow; that the composed <code>forward -&gt; attention</code> layer-slice handoff satisfies <code>attention</code>'s preconditions; that <code>Weights::layer</code> is in bounds and overflow-free across all per-layer weight tensors; that the GQA mapping <code>h / kv_mul</code> lands in <code>0..n_kv_heads</code>; that Q8_0 quantized block and per-group scale slicing in <code>ops::matmul_q80</code> and <code>ops::dot_q80</code> is in bounds and overflow-free; and that the index arithmetic cannot overflow <code>usize</code>. The real slice expressions are transcribed into <code>exec fn</code>s operating on actual <code>&amp;Vec&lt;f32&gt;</code>, <code>&amp;[f32]</code>, and <code>&amp;[i8]</code> slices, so Verus discharges genuine slice-indexing obligations rather than assertions about symbolic expressions.</p>
-
-<h4>Keeping the proof honest</h4>
-<p>A green Verus run is not enough on its own, because the proof verifies a <em>model</em>. If someone changed <code>h / kv_mul</code> in <code>ops.rs</code>, the proof would keep verifying, faithfully, about code that no longer exists — and the green tick would be actively misleading.</p>
-
-<p>So <code>verus/check_citations.py</code> checks the link in both directions. Every symbol the proof and its README cite (<code>ops.rs::attention</code>, <code>model.rs::State::forward</code>, etc.) is resolved in <code>src/</code> via a Rust tokenizer (skipping <code>//</code> and nested <code>/* ... */</code> comments, treating string literals as atomic tokens so string contents cannot satisfy code checks, and matching on full token boundaries) and checked for every required expression — including full lower and upper slice bounds and <code>checked_mul</code> chains. Paired entries are checked against the <code>exec_*</code> bodies in <code>verus/kv_cache_bounds.rs</code> too, so weakening the Verus side fails just like drifting <code>src/</code>. Prose&lt;-&gt;registry coverage is bidirectional, and <code>--self-test</code> runs in-memory mutations across both files in CI. Stdlib only, so it costs nothing.</p>
-
-<p>What it still does not check is semantic equivalence across un-cited code. An edit that preserves a cited expression's text while changing how its inputs are initialized elsewhere would pass, as would a gap in which expressions were transcribed at all. It is a cross-file syntactic tripwire on the likely accidents, not a proof of correspondence.</p>
-
-<h4>What is <strong>not</strong> proved</h4>
-<p><code>verus/README.md</code> lists eleven items; these are the two that matter most:</p>
-
-<ol>
-<li><strong>It is a proof about a transcription, not about the crate.</strong> <code>src/ops.rs</code> and <code>src/model.rs</code> contain no <code>verus!</code> macro and are not compiled by Verus. The citation check above narrows how far this can go wrong; it does not close it.</li>
-<li><strong>Bounds safety does not catch wrong-but-in-bounds bugs.</strong> Mutant #3 (<code>h / kv_mul</code> -&gt; <code>h % n_kv_heads</code>) is also in range and sails straight through. That is the boundary between what a verifier can say and what only the differential test can say, and the proof file says so itself.</li>
-</ol>
+<h4>Source correspondence</h4>
+<p><code>verus/check_citations.py</code> checks the call sites in all four forward paths. It resolves Rust symbols and requires the exact tokens for the config and position guards, helper arguments, cache writes, and complete attention call. It also checks the cited expressions in the remaining transcribed fragments. The self-tests bypass each helper and redirect the layer slice in every forward path. This is a syntactic check. Preserving the cited tokens while changing surrounding control flow can still change what the runtime does.</p>
 
 <h4>Running the proof</h4>
-<p>The <code>proof</code> CI job fetches the prebuilt Verus release, verifies it against the sha256 GitHub publishes for that asset, installs the toolchain Verus asks for (it prints the exact <code>rustup install</code> line, which the job parses rather than hardcoding a version), and runs the verifier. Verus is not a dependency of this crate and is not vendored.</p>
-
-<p>That job was executed, not just reasoned about. Its steps were run verbatim in an emulated <strong>x86_64 Linux</strong> container — the same architecture and OS family as GitHub's <code>ubuntu-latest</code> — and produced:</p>
-
-<pre><code>--- 2. Fetch and unpack Verus (x86-linux) ---
--rw-r--r-- 1 root root 485678212 verus.zip
-verus.zip: OK                      # sha256 matched the pinned digest
-unpacked: 1.6G
---- 3. Locate the Verus binary ---
-Found Verus at verus-dist/verus-x86-linux/verus
---- 4. Install the toolchain Verus requires ---
-verus: required rust toolchain 1.98.1-x86_64-unknown-linux-gnu not found
-  rustup install 1.98.1-x86_64-unknown-linux-gnu
-Verus requires: 1.98.1-x86_64-unknown-linux-gnu
---- 5. Verify the KV-cache, weight-layer, and Q8_0 index-safety proof ---
-verification results:: 46 verified, 0 errors</code></pre>
-
-<p>That run is also what justified the ANSI-colour fix in the toolchain-discovery step: on Linux the parse still had to strip the escape sequence to recover <code>1.98.1-x86_64-unknown-linux-gnu</code> from the same coloured error message.</p>
+<p>The <code>proof</code> job checks citations and generates the proof input, then runs the pinned Verus release with <code>--no-cheating</code>. The baseline must verify before the job runs a software-only mutation that redirects every write to the first row of its layer. CI requires a rejection at an exact-range postcondition. The previous transcribed model at <code>4c2df09</code> recorded <code>46 verified, 0 errors</code>. The generated input requires its own Verus run.</p>
 
 <p>All six GitHub Actions CI jobs (<code>rust</code>, <code>msrv</code>, <code>site-and-provenance</code>, <code>differential</code>, <code>real-weights</code>, and <code>proof</code>) run on GitHub-hosted <code>ubuntu-latest</code> runners on every push and pull request, with no <code>|| true</code> and no <code>continue-on-error</code>.</p>
 

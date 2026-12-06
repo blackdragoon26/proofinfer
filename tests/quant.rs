@@ -262,28 +262,30 @@ fn q80_forward_is_causal_and_bit_identical_across_persistent_pool_threads() {
     };
     let bytes = build_q80_checkpoint(&cfg, true, 32);
     let w = QuantizedWeights::from_bytes(&bytes).unwrap();
-    let prompt = vec![1u32, 7, 19, 42];
+    let tokens = [
+        1u32, 7, 19, 42, 99, 123, 17, 98, 100, 112, 77, 10, 14, 95, 31, 73,
+    ];
+    let prompt = &tokens[..4];
+    assert_eq!(tokens.len(), cfg.seq_len);
 
     let mut s1 = QuantizedState::new(&w.config, w.group_size).unwrap();
     let mut single_logits = Vec::new();
-    for (pos, &t) in prompt.iter().enumerate() {
+    for (pos, &t) in tokens.iter().enumerate() {
         single_logits.push(s1.forward(&w, t, pos).unwrap().to_vec());
     }
 
     // Verify causality: prefix logits match when followed by more tokens.
-    let mut s_long = QuantizedState::new(&w.config, w.group_size).unwrap();
-    for (pos, &t) in [1u32, 7, 19, 42, 99, 123].iter().enumerate() {
-        let l = s_long.forward(&w, t, pos).unwrap();
-        if pos < prompt.len() {
-            assert_eq!(l, single_logits[pos].as_slice());
-        }
+    let mut s_short = QuantizedState::new(&w.config, w.group_size).unwrap();
+    for (pos, &t) in prompt.iter().enumerate() {
+        let l = s_short.forward(&w, t, pos).unwrap();
+        assert_eq!(l, single_logits[pos].as_slice());
     }
 
     // Verify persistent WorkerPool matches single-threaded bit-for-bit.
     for threads in [1usize, 2, 4] {
         let mut sp = QuantizedState::new(&w.config, w.group_size).unwrap();
         pool::with_q80_pool(&w, threads, |p| {
-            for (pos, &t) in prompt.iter().enumerate() {
+            for (pos, &t) in tokens.iter().enumerate() {
                 let got = pool::forward_q80_pooled(&mut sp, &w, p, t, pos).unwrap();
                 for (i, (&a, &b)) in got.iter().zip(single_logits[pos].iter()).enumerate() {
                     assert_eq!(
@@ -301,7 +303,7 @@ fn q80_forward_is_causal_and_bit_identical_across_persistent_pool_threads() {
     generate_q80_sampled_stream(
         &w,
         &mut QuantizedState::new(&w.config, w.group_size).unwrap(),
-        &prompt,
+        prompt,
         6,
         SampleConfig::default(),
         |t| {
@@ -314,7 +316,7 @@ fn q80_forward_is_causal_and_bit_identical_across_persistent_pool_threads() {
     pool::generate_q80_pooled_stream(
         &w,
         &mut QuantizedState::new(&w.config, w.group_size).unwrap(),
-        &prompt,
+        prompt,
         6,
         SampleConfig::default(),
         4,
@@ -330,9 +332,11 @@ fn q80_forward_is_causal_and_bit_identical_across_persistent_pool_threads() {
 #[test]
 fn fp32_persistent_pool_is_bit_identical_to_single_threaded_forward() {
     // 1200 * 128 = 153_600 > PARALLEL_MIN_OPS, exercising worker threads.
-    let bytes = build_fp32_checkpoint(128, 256, 2, 4, 2, 1200, 16);
+    let tokens = [
+        1u32, 5, 11, 23, 85, 77, 36, 15, 19, 42, 99, 123, 17, 98, 14, 95,
+    ];
+    let bytes = build_fp32_checkpoint(128, 256, 2, 4, 2, 1200, tokens.len() as i32);
     let w = Weights::from_bytes(&bytes).unwrap();
-    let tokens = [1u32, 5, 11, 23];
 
     let mut s_ref = State::new(&w.config).unwrap();
     let ref_logits: Vec<Vec<f32>> = tokens

@@ -98,16 +98,17 @@ Two guards keep that number honest:
 
 #### Rust tests, and proof they can fail
 
-96 tests, passing in both release and debug (debug matters: it enables integer
-overflow checks, which is where a wrapping size computation in the loader would
-show up), and tested on the documented MSRV (`1.70.0`) as well as stable.
+The suite runs 98 tests in release and debug. Debug enables integer overflow
+checks, which can expose wrapping size calculations. CI also runs the suite
+on the documented MSRV (`1.70.0`).
 
 | suite | tests | what it covers |
 |---|---|---|
 | `src/ops.rs` + `src/pool.rs` | 28 | kernels against hand-computed answers, empty-slice totality, all-`-inf` softmax stability, bit-identical parallel matmul and persistent worker pool reuse, Q8_0 round-trip and matmul parity, RoPE invariants *and* its frequency schedule, causality of the attention window, `dot` across every length mod 8 |
+| `src/cache.rs` | 2 | exact layer and row endpoints, including the final layer and row and an exclusive end at `usize::MAX` |
 | `src/main.rs` | 3 | raw-byte `safe_print` parity with `run.c`, clean `BrokenPipe` handling, CLI validation for `--threads`, `--temp`, `--top-p`, and `--seed` |
 | `tests/loader.rs` | 18 | totality over hostile input, 2000 pseudo-random buffers, overflow, tensor ordering |
-| `tests/quant.rs` | 4 | Q8_0 v2 loader totality (500 random v2-prefixed hostile buffers, bad versions/flags/group sizes), tied/untied auto-detection, Q8_0 causality, bit-for-bit FP32 and Q8_0 parity across persistent worker pool threads |
+| `tests/quant.rs` | 4 | Q8_0 v2 loader totality (500 random v2-prefixed hostile buffers, bad versions/flags/group sizes), tied/untied auto-detection, Q8_0 causality, bit-for-bit FP32 and Q8_0 parity across persistent worker pool threads through the final context position |
 | `tests/tokenizer.rs` | 18 | exact conformance to Meta's published token ids, hostile headers, raw-byte decode, byte fallback, round trips |
 | `tests/engine.rs` | 25 | causality, determinism, BOS termination, streaming generation and early stop, seeded temperature/top-p sampling, `State::reset` equivalence, config-mismatch rejection, `State::new` overflow/zero-field rejection, `argmax` totality on empty/NaN, `generate` NaN and infinity rejection |
 
@@ -154,13 +155,14 @@ red. This is the inventory:
 | check | how it was shown to fail |
 |---|---|
 | `diff_test.py` (6 FP32 + 6 Q8_0 configs) | 10 injected bugs, `mutation_check.py`, 10/10 (requires a named `FAIL` config; crashes and harness errors are rejected) |
-| `cargo test` (96 tests) | 21 injected bugs, `mutation_check_tests.py`, 21/21 (requires `--no-run` compile success plus at least one `test ... FAILED`; syntax errors fail as `COMPILE_ERROR`) |
+| `cargo test` (98 tests) | 21 injected bugs, `mutation_check_tests.py`, 21/21 (requires `--no-run` compile success plus at least one `test ... FAILED`; syntax errors fail as `COMPILE_ERROR`) |
 | byte-identical greedy output | a RoPE-less mutant binary: `bench.py` reports `DIFFERENT` and exits 1; multi-thread `-t 4` output is also diffed against `-t 1` in CI |
 | zero-dependency & lockfile v3 assertion | a `Cargo.lock` with a second package, with zero packages, naming another package, or upgraded past `version = 3` — all rejected |
 | `reference/check_provenance.py` | 1-byte flip in a vendored file and an unlisted extra file in a scratch copy — both rejected |
-| `verus/check_citations.py` | built-in `--self-test` mutates `src/` upper slice bounds, `checked_mul(kv_dim)`, line/block comments, string-literal spoofing, token-boundary prefix (`0` -> `0x1`), `layer_end`, Q8_0 scale row slices, and weakens `exec_*` slices (`exec_attention_read`, `exec_weight_layer_slice`, and `exec_q80_dot_bounds`) in `verus/kv_cache_bounds.rs` — 11/11 rejected in CI |
+| `verus/check_citations.py` | `--self-test` bypasses the layer and row helpers and redirects the layer slice in all four forward paths, and mutates cited guards, arithmetic, and modeled slices |
+| `verus/generate_proof.py` | `--self-test` checks that changing the runtime row helper reaches the generated input and that a changed executable body fails the comparison |
 | CI workflow wiring | every `steps.<id>.outputs.<name>` resolves to a step that writes it, every `run:` block parses as bash, no `\|\| true` outside comments |
-| Verus itself | `--no-cheating` rejects `assume` / `admit` / `external_body`; the unmutated baseline is run first so "46 verified" cannot mean "the file does not parse" |
+| Verus itself | After the generated baseline verifies under `--no-cheating`, the proof job requires the exact-range contract to reject a wrong but in-bounds row. This is a software-only negative control. |
 
 The full-run commands are in the repository, not just in a shell history:
 `reference/mutation_check.py`, `reference/mutation_check_tests.py`,

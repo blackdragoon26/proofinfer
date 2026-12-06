@@ -15,6 +15,7 @@
 //! * [`pool`]      - zero-dependency persistent worker pool for row-partitioned matmul
 //! * [`tokenizer`] - the Llama 2 BPE vocabulary reader and encoder
 
+mod cache;
 pub mod model;
 pub mod ops;
 pub mod pool;
