@@ -10,10 +10,11 @@
 //! - `State::new`'s checked cache-size arithmetic and `isize::MAX` byte bound
 //! - parametric `Weights::layer` slice bounds across all per-layer weight tensors
 //!
-//! This is a *standalone model* of the indexing arithmetic, not a
-//! verification of the crate. `verus/README.md` gives the symbol-scoped
-//! mapping, the scope of what is and is not covered, and the command that
-//! checks this file.
+//! The cache range helpers are generated from `src/`. The other executable
+//! fragments model their runtime counterparts. `verus/README.md` gives the
+//! symbol-scoped mapping, proof scope, and command for generating the input.
+//! The runtime admits a step at the end of the committed prefix and writes
+//! that row before attention. This model checks the ranges for one step.
 //!
 //! Layout:
 //!   1. `Shapes`, a ghost model of the config and the derived dimensions
@@ -23,10 +24,9 @@
 //!   4. the attention read lemma  (src/ops.rs)
 //!   5. the per-layer write, slice, and weight-layer lemmas  (src/model.rs)
 //!   6. the bridge from mathematical `int` back to `usize`
-//!   7. the same index expressions transcribed as real Rust, including the
-//!      composed `forward -> attention` call, `State::new`'s checked cache
-//!      length, and `Weights::layer`, so Verus discharges the actual
-//!      slice-indexing obligations
+//!   7. executable bounds checks, including the generated cache range
+//!      helpers, the composed `forward -> attention` call, `State::new`'s
+//!      checked cache length, and `Weights::layer`
 //!
 //! Tactic discipline, which is what makes this file verify: in this Verus
 //! release `by (nonlinear_arith)` decides polynomial *identities* only. It
@@ -284,7 +284,7 @@ pub proof fn lemma_gqa_head_in_range(s: &Shapes, h: int)
 
 /// The `pos + 1` live rows fit in one layer because `pos < seq_len`.
 ///
-/// This is the step that turns the caller's guard in `model.rs::State::forward`
+/// This is the step that turns the context guard in `model.rs::State::check_step`
 /// into attention's precondition in `ops.rs::attention`
 /// (`limit * kv_dim <= key_cache.len()`).
 pub proof fn lemma_limit_rows_fit_in_layer(s: &Shapes, pos: int)
@@ -391,15 +391,7 @@ pub proof fn lemma_layer_tensor_slice(n_layers: int, per_layer: int, l: int)
     assert(l * per_layer + per_layer <= n_layers * per_layer);
 }
 
-/// The per-layer cache write is in bounds (`model.rs::State::forward`):
-///
-/// ```text
-/// let base = l * kv_layer_stride + pos * kv_dim;
-/// self.key_cache[base..base + kv_dim].copy_from_slice(&self.k);
-/// self.value_cache[base..base + kv_dim].copy_from_slice(&self.v);
-/// ```
-///
-/// The written range is exactly row `pos` of layer `l`.
+/// Row `pos` of layer `l` fits in that layer and in the full cache.
 pub proof fn lemma_cache_write_in_cache(s: &Shapes, l: int, pos: int)
     requires
         s.valid(),
@@ -509,15 +501,12 @@ pub proof fn lemma_index_fits_in_usize(index: int, buf_len: int)
 }
 
 // ===========================================================================
-// 7. The same index expressions, as real Rust
+// 7. Executable index arithmetic
 // ===========================================================================
 //
-// The lemmas above are arithmetic over a model. What ties them to *this
-// program* is what follows: the loop bodies of `ops::attention`,
-// `model::State::forward`, `model::State::new`'s checked cache sizing, and
-// `model::Weights::layer` with the index expressions copied across verbatim,
-// so that Verus discharges the actual slice-indexing obligations, including
-// its implicit no-overflow check on the index arithmetic.
+// The lemmas above are arithmetic over a model. Here Verus checks concrete
+// usize arithmetic and slice indexing. The generated cache-range bodies
+// come from src/cache.rs. The remaining fragments are transcribed.
 //
 // `exec_forward_cache_write_and_layer_slice` now calls `exec_attention_read`
 // directly on `&key_cache[layer_start..layer_end]` and
@@ -824,8 +813,51 @@ pub fn exec_attention_read(
     }
 }
 
-/// `model.rs::State::forward`, the per-layer cache write, layer slice, and
-/// composed call into `exec_attention_read` (`ops.rs::attention`).
+// `cache.rs::cache_layer_range` computes the exact layer boundaries.
+CACHE_RANGE_SIGNATURE(cache_layer_range)
+    requires
+        layer as int * stride as int + stride as int <= usize::MAX,
+    ensures
+        range.0 as int == layer as int * stride as int,
+        range.1 as int == (layer as int + 1) * stride as int,
+        0 <= range.0 <= range.1 <= usize::MAX,
+        stride > 0 ==> range.0 < range.1,
+{
+    proof {
+        lemma_mul_inequality(0, layer as int, stride as int);
+        assert(0 * stride as int == 0) by (nonlinear_arith);
+        assert(layer as int * stride as int + stride as int
+            == (layer as int + 1) * stride as int) by (nonlinear_arith);
+    }
+    // CACHE_RANGE_BODY: cache_layer_range
+}
+
+// `cache.rs::cache_row_range` computes the exact absolute row boundaries.
+CACHE_RANGE_SIGNATURE(cache_row_range)
+    requires
+        layer_start as int + pos as int * kv_dim as int + kv_dim as int <= usize::MAX,
+    ensures
+        range.0 as int == layer_start as int + pos as int * kv_dim as int,
+        range.1 as int == layer_start as int + (pos as int + 1) * kv_dim as int,
+        layer_start <= range.0 <= range.1 <= usize::MAX,
+        kv_dim > 0 ==> range.0 < range.1,
+{
+    proof {
+        lemma_mul_inequality(0, pos as int, kv_dim as int);
+        assert(0 * kv_dim as int == 0) by (nonlinear_arith);
+        assert(pos as int * kv_dim as int + kv_dim as int
+            == (pos as int + 1) * kv_dim as int) by (nonlinear_arith);
+    }
+    // CACHE_RANGE_BODY: cache_row_range
+}
+
+/// The per-layer cache write and slice in `model.rs::State::forward`,
+/// `quant.rs::QuantizedState::forward`, `pool.rs::forward_fp32_pooled`, and
+/// `pool.rs::forward_q80_pooled`, composed with `exec_attention_read`.
+/// The runtime checks `pos == next_pos` before the layer loop. Positions
+/// `0..pos` are already committed and each layer writes row `pos` before
+/// reading `0..pos + 1`. The prefix state and the final cursor update are
+/// tracked by source citations and Rust tests.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn exec_forward_cache_write_and_layer_slice(
     key_cache: &Vec<f32>,
@@ -847,7 +879,7 @@ pub fn exec_forward_cache_write_and_layer_slice(
         head_size > 0,
         n_kv_heads > 0,
         n_heads % n_kv_heads == 0,
-        // `model.rs::State::forward`'s guard
+        // `model.rs::State::check_step`'s context guard
         pos < seq_len,
         // `model.rs::State::new`'s `checked_mul` + `lemma_kv_dim_le_dim`
         head_size * n_kv_heads <= usize::MAX,
@@ -895,7 +927,6 @@ pub fn exec_forward_cache_write_and_layer_slice(
             value_cache.len() == n_layers * kv_layer_stride,
         decreases n_layers - l,
     {
-        // `model.rs::State::forward` cache write
         proof {
             assert((pos as int) < (seq_len as int));
             assert((pos as int) + 1 <= seq_len as int);
@@ -922,13 +953,21 @@ pub fn exec_forward_cache_write_and_layer_slice(
                 <= value_cache.len() as int);
         }
 
-        let base = l * kv_layer_stride + pos * kv_dim;
-        let _k_slot = &key_cache[base..base + kv_dim];
-        let _v_slot = &value_cache[base..base + kv_dim];
+        let (layer_start, layer_end) = cache_layer_range(l, kv_layer_stride);
+        proof {
+            assert(layer_end as int == layer_start as int + kv_layer_stride as int);
+        }
+        let (row_start, row_end) = cache_row_range(layer_start, pos, kv_dim);
+        proof {
+            assert(row_end as int - row_start as int == kv_dim as int);
+            assert(layer_start <= row_start <= row_end <= layer_end);
+            // The row written by this step ends exactly at the end of the
+            // prefix that attention reads in this layer.
+            assert(row_end as int == layer_start as int + (pos as int + 1) * kv_dim as int);
+        }
+        let _k_slot = &key_cache[row_start..row_end];
+        let _v_slot = &value_cache[row_start..row_end];
 
-        // `model.rs::State::forward` layer slice -> composed `ops.rs::attention` read
-        let layer_start = l * kv_layer_stride;
-        let layer_end = layer_start + kv_layer_stride;
         let layer_k = &key_cache[layer_start..layer_end];
         let layer_v = &value_cache[layer_start..layer_end];
 

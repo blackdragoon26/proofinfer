@@ -27,8 +27,8 @@
 use std::path::Path;
 
 use crate::model::{
-    checked_tensor_len, select_next_token, try_zeroed_f32_vec, Config, LoadError, Rng, RunError,
-    SampleConfig, State, Weights,
+    check_generation_input, checked_tensor_len, select_next_token, try_zeroed_f32_vec, Config,
+    LoadError, Rng, RunError, SampleConfig, State, Weights,
 };
 use crate::ops::{self, AttentionDims, QSlice, Q80_MAX_GROUP_SIZE};
 
@@ -507,16 +507,17 @@ impl QuantizedState {
         self.base.logits()
     }
 
+    /// The next position to forward, or `config.seq_len` when the cache is full.
+    pub fn next_position(&self) -> usize {
+        self.base.next_position()
+    }
+
+    /// Start a new sequence at position zero. See [`State::reset`].
     pub fn reset(&mut self) {
         self.base.reset();
     }
 
-    pub fn forward(
-        &mut self,
-        w: &QuantizedWeights,
-        token: u32,
-        pos: usize,
-    ) -> Result<&[f32], RunError> {
+    pub(crate) fn check_weights(&self, w: &QuantizedWeights) -> Result<(), RunError> {
         let cfg = &w.config;
         if self.base.config != *cfg || self.group_size != w.group_size {
             return Err(RunError::StateMismatch {
@@ -526,19 +527,19 @@ impl QuantizedState {
                 ),
             });
         }
-        if token as usize >= cfg.vocab_size {
-            return Err(RunError::TokenOutOfRange {
-                token,
-                vocab_size: cfg.vocab_size,
-            });
-        }
-        if pos >= cfg.seq_len {
-            return Err(RunError::PositionOutOfRange {
-                pos,
-                seq_len: cfg.seq_len,
-            });
-        }
+        Ok(())
+    }
 
+    /// Forward one token using the same position contract as [`State::forward`].
+    pub fn forward(
+        &mut self,
+        w: &QuantizedWeights,
+        token: u32,
+        pos: usize,
+    ) -> Result<&[f32], RunError> {
+        let cfg = &w.config;
+        self.check_weights(w)?;
+        self.base.check_step(token, pos)?;
         let dims = w.attention_dims();
         let d = cfg.dim;
         let hid = cfg.hidden_dim;
@@ -571,12 +572,11 @@ impl QuantizedState {
             ops::rope(&mut self.base.q, dims.n_heads, dims.head_size, pos);
             ops::rope(&mut self.base.k, dims.n_kv_heads, dims.head_size, pos);
 
-            let base = l * kv_layer_stride + pos * kv_dim;
-            self.base.key_cache[base..base + kv_dim].copy_from_slice(&self.base.k);
-            self.base.value_cache[base..base + kv_dim].copy_from_slice(&self.base.v);
+            let (layer_start, layer_end) = crate::cache::cache_layer_range(l, kv_layer_stride);
+            let (row_start, row_end) = crate::cache::cache_row_range(layer_start, pos, kv_dim);
+            self.base.key_cache[row_start..row_end].copy_from_slice(&self.base.k);
+            self.base.value_cache[row_start..row_end].copy_from_slice(&self.base.v);
 
-            let layer_start = l * kv_layer_stride;
-            let layer_end = layer_start + kv_layer_stride;
             ops::attention(
                 &mut self.base.att,
                 &self.base.q,
@@ -655,11 +655,13 @@ impl QuantizedState {
             gs,
         );
 
-        Ok(&self.base.logits)
+        Ok(self.base.commit_step(pos))
     }
 }
 
 /// Stream up to `n` tokens from a Q8_0 model (single-threaded path).
+///
+/// See [`crate::model::generate_sampled_stream`] for state reuse and stopping behavior.
 pub fn generate_q80_sampled_stream<F>(
     w: &QuantizedWeights,
     state: &mut QuantizedState,
@@ -671,20 +673,9 @@ pub fn generate_q80_sampled_stream<F>(
 where
     F: FnMut(u32) -> bool,
 {
-    sample.validate()?;
-    if prompt.is_empty() {
-        return Err(RunError::EmptyPrompt);
-    }
-    if prompt
-        .len()
-        .checked_add(n)
-        .map_or(true, |total| total > w.config.seq_len)
-    {
-        return Err(RunError::TooManyTokens {
-            requested: prompt.len().saturating_add(n),
-            seq_len: w.config.seq_len,
-        });
-    }
+    check_generation_input(&w.config, prompt, n, sample)?;
+    state.check_weights(w)?;
+    state.reset();
 
     let mut rng = Rng::new(sample.seed);
     let mut probs: Vec<f32> = Vec::new();

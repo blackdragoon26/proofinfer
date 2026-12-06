@@ -30,6 +30,7 @@ Usage:
     python3 reference/diff_test.py --binary ./target/release/proofinfer
     python3 reference/diff_test.py --config tiny --config mqa
     python3 reference/diff_test.py --checkpoint stories15M.pt -n 200
+    python3 reference/diff_test.py --checkpoint stories15M.pt --q80 -n 16
 """
 
 from __future__ import annotations
@@ -39,7 +40,6 @@ import contextlib
 import dataclasses
 import io
 import os
-import subprocess
 import sys
 import tempfile
 import time
@@ -48,6 +48,8 @@ from typing import Optional
 
 import numpy as np
 import torch
+
+from q80_trace import REAL_MAX_TOKENS, compare_checkpoint, dump_engine_logits, sha256
 
 REPO = Path(__file__).resolve().parent.parent
 LLAMA2C = REPO / "reference" / "llama2c"
@@ -68,6 +70,8 @@ from model import ModelArgs, Transformer  # noqa: E402
 # sides agree it is" and "the answer is large and the relative error is small".
 ABS_TOL = 1e-4
 REL_TOL = 1e-4
+Q80_MIN_COSINE = 0.999
+Q80_MIN_TOP1 = 0.95
 
 # Llama 2's BOS id, fixed by the SentencePiece convention. The real-weights mode
 # starts from it so the harness needs no tokenizer.
@@ -133,29 +137,14 @@ class Result:
     max_abs_got: float
     top1_agreed: int
     n_positions: int
-    worst: Optional[str] = None
-    top1_mismatches: int = 0
+    failures: tuple[str, ...]
     q80_mode: bool = False
     pos0_max_err: float = 0.0
     min_cosine: float = 1.0
 
     @property
     def ok(self) -> bool:
-        if self.q80_mode:
-            # Dynamic INT8 activation quantization uses round(), which is
-            # discontinuous at half-integers: a 1-ULP upstream difference
-            # between batched PyTorch SDPA and token-by-token KV attention can
-            # flip one quantized activation by +/-1 and propagate through the
-            # causal KV cache on later positions. Checking pos0_max_err <= 1e-4
-            # pins exact Q8_0 weight/scale/embedding/classifier arithmetic to
-            # ~1e-6, while min_cosine >= 0.999 and >= 95% top-1 guard every
-            # position across the full causal context.
-            return (
-                self.pos0_max_err <= ABS_TOL
-                and self.min_cosine >= 0.999
-                and (self.top1_agreed / max(self.n_positions, 1)) >= 0.95
-            )
-        return self.max_rel_to_tol <= 1.0 and self.top1_mismatches == 0
+        return not self.failures
 
 
 def reinitialise(model: Transformer, seed: int) -> None:
@@ -236,70 +225,72 @@ def reference_logits(model: Transformer, tokens: torch.Tensor) -> np.ndarray:
     return logits[0].to(torch.float32).numpy()
 
 
-def run_engine(binary: Path, checkpoint: Path, tokens: list[int], dump: Path) -> np.ndarray:
+def run_engine(
+    binary: Path, checkpoint: Path, tokens: list[int], dump: Path, vocab: int,
+) -> np.ndarray:
     """Run the Rust engine over `tokens` and return its `(n, vocab)` logits."""
-    args = [
-        str(binary),
-        str(checkpoint),
-        "--tokens",
-        ",".join(str(t) for t in tokens),
-        "--dump-logits",
-        str(dump),
-    ]
-    proc = subprocess.run(args, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"engine exited {proc.returncode}\n"
-            f"  command: {' '.join(args)}\n"
-            f"  stderr: {proc.stderr.strip()}"
-        )
-
-    raw = np.fromfile(dump, dtype="<f4")
-    n = len(tokens)
-    if raw.size == 0 or raw.size % n != 0:
-        raise RuntimeError(
-            f"engine wrote {raw.size} floats, which is not a whole number of "
-            f"rows for {n} positions; the dump is malformed"
-        )
-    # The vocabulary size is implied by the row length rather than read back
-    # from the checkpoint: the engine writes exactly `vocab` floats per
-    # position, so a mismatch here means the shapes disagree and `compare`
-    # will report it with both shapes named.
-    return raw.reshape(n, raw.size // n)
+    dump_engine_logits(binary, checkpoint, tokens, dump, vocab)
+    return np.fromfile(dump, dtype="<f4").reshape(len(tokens), vocab)
 
 
 def compare(name: str, ref: np.ndarray, got: np.ndarray, *, q80_mode: bool = False) -> Result:
-    """Compare two `(n, vocab)` logit matrices under the stated tolerance."""
+    """Compare FP32 logits or the batched Q8_0 distribution across the trace."""
     if ref.shape != got.shape:
         raise RuntimeError(f"{name}: shape mismatch {ref.shape} vs {got.shape}")
+    nonfinite = ~np.isfinite(ref) | ~np.isfinite(got)
+    if nonfinite.any():
+        row, col = divmod(nonfinite.argmax(), ref.shape[1])
+        raise RuntimeError(f"{name}: position {row}, logit {col}: non-finite reference or engine value")
 
+    # Widen the diagnostics so operations on finite FP32 values stay finite.
+    ref = ref.astype(np.float64)
+    got = got.astype(np.float64)
     err = np.abs(got - ref)
     allowed = ABS_TOL + REL_TOL * np.abs(ref)
-    # Divide rather than compare directly so the report can say *how far* over
-    # budget something is, which is the difference between a useful CI failure
-    # and a bare "assertion failed".
-    with np.errstate(divide="ignore", invalid="ignore"):
-        ratio = np.where(allowed > 0, err / allowed, np.inf)
-
+    ratio = err / allowed
     ref_top1 = ref.argmax(axis=-1)
     got_top1 = got.argmax(axis=-1)
-    mismatches = int((ref_top1 != got_top1).sum())
+    disagreed = np.flatnonzero(ref_top1 != got_top1)
+    agreed = ref.shape[0] - disagreed.size
+    pos0_max_err = float(err[0].max())
+    min_cosine = 1.0
+    failures = []
 
-    per_pos_max = err.max(axis=-1)
-    pos0_max_err = float(per_pos_max[0])
-    ref_norm = np.linalg.norm(ref, axis=-1)
-    got_norm = np.linalg.norm(got, axis=-1)
-    denom = np.maximum(ref_norm * got_norm, 1e-12)
-    cosines = (ref * got).sum(axis=-1) / denom
-    min_cosine = float(cosines.min())
+    def logit(row: int, col: int) -> str:
+        return (
+            f"position {row}, logit {col}: ref={ref[row, col]:.6g} "
+            f"got={got[row, col]:.6g} err={err[row, col]:.3g}"
+        )
 
-    worst = None
-    if np.isfinite(ratio).any() and ratio.max() > 1.0:
-        pos = np.unravel_index(int(np.nanargmax(np.where(np.isfinite(ratio), ratio, -np.inf))), ratio.shape)
-        worst = (
-            f"position {int(pos[0])}, logit {int(pos[1])}: "
-            f"ref={ref[pos]:.6g} got={got[pos]:.6g} "
-            f"err={err[pos]:.3g} allowed={allowed[pos]:.3g}"
+    if q80_mode:
+        # A batched float reduction can cross a dynamic quantization tie,
+        # so these cases retain the original distribution thresholds. The
+        # independent integer oracle supplies the strict later-row check.
+        bad_initial = np.flatnonzero(err[0] > ABS_TOL)
+        if bad_initial.size:
+            failures.append(f"position-zero bound {ABS_TOL:g} exceeded at {logit(0, bad_initial[0])}")
+        denom = np.maximum(np.linalg.norm(ref, axis=-1) * np.linalg.norm(got, axis=-1), 1e-12)
+        cosines = (ref * got).sum(axis=-1) / denom
+        min_cosine = float(cosines.min())
+        bad_cosine = np.flatnonzero(cosines < Q80_MIN_COSINE)
+        if bad_cosine.size:
+            row = bad_cosine[0]
+            col = err[row].argmax()
+            failures.append(
+                f"cosine {cosines[row]:.6f} below {Q80_MIN_COSINE:g} at "
+                f"{logit(row, col)} (largest error in row)"
+            )
+    else:
+        outside = ratio > 1
+        if outside.any():
+            row, col = divmod(outside.argmax(), ref.shape[1])
+            failures.append(f"elementwise bound exceeded at {logit(row, col)} allowed={allowed[row, col]:.3g}")
+
+    required_agreement = Q80_MIN_TOP1 if q80_mode else 1.0
+    if agreed / ref.shape[0] < required_agreement:
+        row = disagreed[0]
+        failures.append(
+            f"top-1 first differs at position {row}, ref logit {ref_top1[row]}, got logit {got_top1[row]}"
         )
 
     return Result(
@@ -308,10 +299,9 @@ def compare(name: str, ref: np.ndarray, got: np.ndarray, *, q80_mode: bool = Fal
         max_rel_to_tol=float(ratio.max()),
         max_abs_ref=float(np.abs(ref).max()),
         max_abs_got=float(np.abs(got).max()),
-        top1_agreed=int((ref_top1 == got_top1).sum()),
+        top1_agreed=int(agreed),
         n_positions=ref.shape[0],
-        worst=worst,
-        top1_mismatches=mismatches,
+        failures=tuple(failures),
         q80_mode=q80_mode,
         pos0_max_err=pos0_max_err,
         min_cosine=min_cosine,
@@ -400,12 +390,19 @@ def q80_reference_logits(model: Transformer, tokens: torch.Tensor, group_size: i
         return logits[0].to(torch.float32).numpy()
 
 
+def export_group_size(model: Transformer) -> int:
+    dim = model.params.dim
+    hidden = model.layers[0].feed_forward.w1.weight.shape[0]
+    group_size = 64
+    while dim % group_size or hidden % group_size:
+        group_size //= 2
+    return group_size
+
+
 def run_random_q80_config(cfg: Config, binary: Path, seed: int) -> Result:
     """Differential test for a `version2_export` Q8_0 quantized checkpoint."""
     model = build_reference(cfg, seed)
-    group_size = 64
-    while cfg.dim % group_size != 0:
-        group_size //= 2
+    group_size = export_group_size(model)
 
     with tempfile.TemporaryDirectory() as tmp:
         checkpoint = Path(tmp) / f"{cfg.name}_q80.bin"
@@ -421,7 +418,7 @@ def run_random_q80_config(cfg: Config, binary: Path, seed: int) -> Result:
 
         ref = q80_reference_logits(model, tokens, group_size)
         ids = [int(t) for t in tokens[0].tolist()]
-        got = run_engine(binary, checkpoint, ids, logits_path)
+        got = run_engine(binary, checkpoint, ids, logits_path, cfg.vocab_size)
 
     return compare(f"{cfg.name}:q80", ref, got, q80_mode=True)
 
@@ -450,7 +447,7 @@ def run_random_config(cfg: Config, binary: Path, seed: int) -> Result:
 
         ref = reference_logits(model, tokens)
         ids = [int(t) for t in tokens[0].tolist()]
-        got = run_engine(binary, checkpoint, ids, logits_path)
+        got = run_engine(binary, checkpoint, ids, logits_path, cfg.vocab_size)
 
     return compare(cfg.name, ref, got)
 
@@ -461,26 +458,14 @@ def run_real_checkpoint(
     n: int,
     workdir: Path,
     export_bin: Optional[Path] = None,
-) -> Result:
-    """Compare against a genuinely trained checkpoint.
-
-    The random-weight suite proves the *maths* agrees. It cannot prove the engine
-    loads and runs a real Llama 2 checkpoint, because a real one has weight
-    distributions, activation magnitudes and a 32000-entry vocabulary that a
-    synthetic checkpoint does not. This mode closes that gap.
-
-    The token sequence is produced by the *reference* greedy decoder, so the
-    engine is being asked about a sequence chosen by a completely independent
-    implementation, and every position of it is compared.
-
-    The prompt is a bare BOS. That is not laziness: this is a numerical
-    comparison, so what the tokens *mean* is irrelevant - any valid id sequence
-    exercises the same code paths. Using BOS alone means the harness needs no
-    tokenizer at all, which keeps `sentencepiece` out of the differential-test
-    dependency set and removes any question about the two sides having
-    tokenised the same text differently. (`tests/tokenizer.rs` is where
-    tokenisation is actually tested, against Meta's own vectors.)
-    """
+    *,
+    q80: bool = False,
+) -> Result | bool:
+    """Run a trained checkpoint on a token trace produced by FP32 PyTorch."""
+    mode = "Q8_0 v2 integer trace" if q80 else "legacy FP32"
+    print(f"trained-checkpoint CPU comparison ({mode}): {checkpoint}")
+    if q80:
+        print(f"  source checkpoint sha256={sha256(checkpoint)}")
     model = load_checkpoint(str(checkpoint))
     model.eval()
     seq_len = model.params.max_seq_len
@@ -518,9 +503,6 @@ def run_real_checkpoint(
         tokens.append(int(logits[0, -1].argmax().item()))
     print(f"  decoded {len(tokens)} tokens in {time.time() - started:.1f}s", flush=True)
 
-    idx = torch.tensor([tokens], dtype=torch.long)
-    ref = reference_logits(model, idx)
-
     if export_bin is not None:
         ckpt_resolved = checkpoint.resolve()
         exp_resolved = export_bin.resolve()
@@ -532,12 +514,19 @@ def run_real_checkpoint(
                 f"--export-bin ({export_bin}) resolves to the same file as "
                 f"--checkpoint ({checkpoint}); refusing to overwrite the input checkpoint"
             )
-    legacy = export_bin.resolve() if export_bin else workdir / f"{checkpoint.stem}.bin"
-    legacy.parent.mkdir(parents=True, exist_ok=True)
-    with contextlib.redirect_stdout(io.StringIO()):
-        legacy_export(model, str(legacy))
-    got = run_engine(binary, legacy, tokens, workdir / f"{checkpoint.stem}.f32")
+    suffix = ".q80.bin" if q80 else ".bin"
+    exported = export_bin.resolve() if export_bin else workdir / f"{checkpoint.stem}{suffix}"
+    exported.parent.mkdir(parents=True, exist_ok=True)
+    dump = workdir / f"{checkpoint.stem}.f32"
+    if q80:
+        with contextlib.redirect_stdout(io.StringIO()):
+            version2_export(model, str(exported), group_size=export_group_size(model))
+        return compare_checkpoint(binary, exported, tokens, dump, synthetic=False)
 
+    ref = reference_logits(model, torch.tensor([tokens], dtype=torch.long))
+    with contextlib.redirect_stdout(io.StringIO()):
+        legacy_export(model, str(exported))
+    got = run_engine(binary, exported, tokens, dump, vocab)
     return compare(f"real:{checkpoint.name}", ref, got)
 
 
@@ -556,8 +545,8 @@ def report(results: list[Result]) -> None:
                 f"{r.name:<18}{r.pos0_max_err:>12.3e}{r.max_abs_err:>12.3e}"
                 f"{r.min_cosine:>11.6f}{top1:>12}{status:>9}"
             )
-            if not r.ok and r.worst:
-                print(f"{'':<18}  worst: {r.worst}")
+            for failure in r.failures:
+                print(f"  {failure}")
         print()
         return
 
@@ -573,13 +562,8 @@ def report(results: list[Result]) -> None:
             f"{r.name:<16}{r.max_abs_err:>12.3e}{r.max_abs_ref:>12.3e}"
             f"{r.max_rel_to_tol:>10.3f}{top1:>12}{status:>9}"
         )
-        if not r.ok and r.worst:
-            print(f"{'':<16}  worst: {r.worst}")
-        if r.top1_mismatches:
-            print(
-                f"{'':<16}  {r.top1_mismatches} position(s) where the argmax "
-                f"disagrees with the reference"
-            )
+        for failure in r.failures:
+            print(f"  {failure}")
     print()
 
 
@@ -605,18 +589,17 @@ def main() -> int:
     parser.add_argument(
         "-n",
         type=int,
-        default=200,
-        help="with --checkpoint, how many tokens to greedy-decode",
+        help="with --checkpoint, number of tokens to greedy-decode (FP32: 200, Q8_0: 16)",
     )
     parser.add_argument(
         "--export-bin",
         type=Path,
-        help="with --checkpoint, also save the exported legacy .bin checkpoint at this path",
+        help="with --checkpoint, save the exported .bin at this path",
     )
     parser.add_argument(
         "--q80",
         action="store_true",
-        help="export and differentially test version 2 Q8_0 quantized checkpoints",
+        help="run the Q8_0 PyTorch distribution cases or a trained v2 integer trace with --checkpoint",
     )
     args = parser.parse_args()
 
@@ -633,6 +616,11 @@ def main() -> int:
         print("error: --export-bin requires --checkpoint", file=sys.stderr)
         return 2
 
+    n = args.n if args.n is not None else (16 if args.q80 else 200)
+    if args.checkpoint and (n < 1 or (args.q80 and n > REAL_MAX_TOKENS)):
+        limit = f" in 1..{REAL_MAX_TOKENS} for a trained Q8_0 trace" if args.q80 else " positive"
+        parser.error(f"-n must be{limit}")
+
     with tempfile.TemporaryDirectory() as tmp:
         workdir = Path(tmp)
 
@@ -640,10 +628,13 @@ def main() -> int:
             if not args.checkpoint.exists():
                 print(f"error: no such checkpoint: {args.checkpoint}", file=sys.stderr)
                 return 2
-            print(f"real-weight mode: {args.checkpoint}")
-            results = [
-                run_real_checkpoint(binary, args.checkpoint, args.n, workdir, args.export_bin)
-            ]
+            result = run_real_checkpoint(
+                binary, args.checkpoint, n, workdir, args.export_bin, q80=args.q80,
+            )
+            if isinstance(result, bool):
+                print(f"trained-checkpoint Q8_0 v2: {'PASS' if result else 'FAIL'}")
+                return 0 if result else 1
+            results = [result]
         else:
             selected = CONFIGS
             if args.config:
