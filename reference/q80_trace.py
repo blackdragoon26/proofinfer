@@ -260,13 +260,18 @@ def causal_logits(weights: Weights, tokens: list[int]) -> tuple[list[list[float]
             x = quantize(rmsnorm(row, layer.ffn_norm))
             gate = layer.gate.project(x)
             up = layer.up.project(x)
-            hidden = [f32(a / (1 + math.exp(-a)) * b) for a, b in zip(gate, up)]
+            hidden = [f32(_silu(a) * b) for a, b in zip(gate, up)]
             update = layer.down.project(quantize(hidden))
             stream[pos] = [f32(residual + delta) for residual, delta in zip(row, update)]
 
     logits = [weights.classifier.project(quantize(rmsnorm(row, weights.final_norm))) for row in stream]
     return logits, quantize.rounding_distance
 
+def _silu(a):
+    if a >= 0.0:
+        return a / (1.0 + math.exp(-a))
+    e = math.exp(a)
+    return a * e / (1.0 + e)   # same value, no overflow for very negative
 
 def dump_engine_logits(binary: Path, checkpoint: Path, tokens: list[int], dump: Path, vocab: int) -> None:
     args = [
