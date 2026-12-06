@@ -13,7 +13,10 @@ fn main() -> ExitCode {
         return match fixtures::write(Path::new(&dir)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("cannot write fixtures to {}: {err}", Path::new(&dir).display());
+                eprintln!(
+                    "cannot write fixtures to {}: {err}",
+                    Path::new(&dir).display()
+                );
                 ExitCode::FAILURE
             }
         };

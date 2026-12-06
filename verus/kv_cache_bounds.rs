@@ -13,6 +13,8 @@
 //! The cache range helpers are generated from `src/`. The other executable
 //! fragments model their runtime counterparts. `verus/README.md` gives the
 //! symbol-scoped mapping, proof scope, and command for generating the input.
+//! The runtime admits a step at the end of the committed prefix and writes
+//! that row before attention. This model checks the ranges for one step.
 //!
 //! Layout:
 //!   1. `Shapes`, a ghost model of the config and the derived dimensions
@@ -282,7 +284,7 @@ pub proof fn lemma_gqa_head_in_range(s: &Shapes, h: int)
 
 /// The `pos + 1` live rows fit in one layer because `pos < seq_len`.
 ///
-/// This is the step that turns the caller's guard in `model.rs::State::forward`
+/// This is the step that turns the context guard in `model.rs::State::check_step`
 /// into attention's precondition in `ops.rs::attention`
 /// (`limit * kv_dim <= key_cache.len()`).
 pub proof fn lemma_limit_rows_fit_in_layer(s: &Shapes, pos: int)
@@ -852,6 +854,10 @@ CACHE_RANGE_SIGNATURE(cache_row_range)
 /// The per-layer cache write and slice in `model.rs::State::forward`,
 /// `quant.rs::QuantizedState::forward`, `pool.rs::forward_fp32_pooled`, and
 /// `pool.rs::forward_q80_pooled`, composed with `exec_attention_read`.
+/// The runtime checks `pos == next_pos` before the layer loop. Positions
+/// `0..pos` are already committed and each layer writes row `pos` before
+/// reading `0..pos + 1`. The prefix state and the final cursor update are
+/// tracked by source citations and Rust tests.
 #[verifier::exec_allows_no_decreases_clause]
 pub fn exec_forward_cache_write_and_layer_slice(
     key_cache: &Vec<f32>,
@@ -873,7 +879,7 @@ pub fn exec_forward_cache_write_and_layer_slice(
         head_size > 0,
         n_kv_heads > 0,
         n_heads % n_kv_heads == 0,
-        // `model.rs::State::forward`'s guard
+        // `model.rs::State::check_step`'s context guard
         pos < seq_len,
         // `model.rs::State::new`'s `checked_mul` + `lemma_kv_dim_le_dim`
         head_size * n_kv_heads <= usize::MAX,
@@ -955,6 +961,9 @@ pub fn exec_forward_cache_write_and_layer_slice(
         proof {
             assert(row_end as int - row_start as int == kv_dim as int);
             assert(layer_start <= row_start <= row_end <= layer_end);
+            // The row written by this step ends exactly at the end of the
+            // prefix that attention reads in this layer.
+            assert(row_end as int == layer_start as int + (pos as int + 1) * kv_dim as int);
         }
         let _k_slot = &key_cache[row_start..row_end];
         let _v_slot = &value_cache[row_start..row_end];

@@ -50,7 +50,11 @@ fn q80(embedding: &[i8], classifier: &[i8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.extend(0x616b_3432u32.to_le_bytes());
     bytes.extend(2i32.to_le_bytes());
-    bytes.extend(header(VOCAB_SIZE as i32).into_iter().flat_map(i32::to_le_bytes));
+    bytes.extend(
+        header(VOCAB_SIZE as i32)
+            .into_iter()
+            .flat_map(i32::to_le_bytes),
+    );
     bytes.push(0); // untied classifier
     bytes.extend((DIM as i32).to_le_bytes()); // group size
     bytes.resize(256, 0);

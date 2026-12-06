@@ -121,7 +121,10 @@ bidirectionally against both `src/` and `verus/kv_cache_bounds.rs` by
 | `model.rs::State::new`, `model.rs::try_zeroed_f32_vec` | Checked cache allocation and standard-library byte-capacity bound | `exec_checked_cache_len` |
 | `quant.rs::QuantizedState::new` | Reuses `State::new` for the cache and score buffers | Same allocation model |
 | `cache.rs::cache_layer_range`, `cache.rs::cache_row_range` | Whole executable bodies from Cargo's source | Exact range contracts in the generated Verus input |
-| `model.rs::State::forward`, `quant.rs::QuantizedState::forward`, `pool.rs::forward_fp32_pooled`, `pool.rs::forward_q80_pooled` | Config and position guards, layer stride and loop, row writes using helper results, and layer slices passed to `attention` | `exec_forward_cache_write_and_layer_slice` calls the generated helpers and `exec_attention_read` |
+| `model.rs::State::check_config`, `quant.rs::QuantizedState::check_weights` | Reject mismatched configuration or Q8_0 group size with `StateMismatch` | Support the assumption that weights and state share the dimensions used to allocate the buffers |
+| `model.rs::State::check_step` | Reject `pos >= self.config.seq_len` with `PositionOutOfRange` and `pos != self.next_pos` with `PositionOutOfOrder` | The context guard supplies `pos < seq_len` |
+| `model.rs::State::new`, `model.rs::State::reset`, `model.rs::State::commit_step` | Initialize and reset `next_pos` to `0`, then advance it to `pos + 1` on success | Runtime committed-prefix contract |
+| `model.rs::State::forward`, `quant.rs::QuantizedState::forward`, `pool.rs::forward_fp32_pooled`, `pool.rs::forward_q80_pooled` | Validation calls, layer stride and loop, row writes using helper results, layer slices passed to `attention`, and commit after logits | `exec_forward_cache_write_and_layer_slice` calls the generated helpers and `exec_attention_read` |
 | `ops.rs::dot_q80` | `let n_groups = d / group_size; &w.q[start..end], &x.q[start..end], w.s[g], x.s[g]` | `lemma_q80_group_slice_in_row`, `exec_q80_dot_bounds` |
 | `ops.rs::matmul_q80` | `&w.q[i*d..i*d+d]`, `&w.s[i*row_groups..i*row_groups+row_groups]` | `lemma_q80_row_and_scale_in_matrix`, `exec_q80_matmul_bounds` calling `exec_q80_dot_bounds` |
 
@@ -135,12 +138,13 @@ establishes this from the cache shape, checked size, and legal indices.
 It assumes that the validated model dimensions agree with the configuration
 that allocated the state buffers.
 
-The four runtime call sites, including their configuration and position
-guards, are checked syntactically. The citation checker resolves each symbol
-and checks token sequences for the helper calls, row copies, and complete
-attention call. Its self-test bypasses the layer helper, row helper, and layer
-slice in each forward path. The checker cannot establish control flow or
-semantic equivalence across uncited code.
+The citation checker checks the guards in their shared helpers. In all four
+forward paths it checks the source order of validation, range helper calls,
+row copies, the complete attention call, the classifier, and the commit. Its
+self-test exercises changes to the shared guards and cursor updates, and
+bypasses validation, moves the position check after cache writes, and bypasses
+the range helpers and attention layer slice in each forward path. These are
+syntactic checks of cited expressions and their order in the source.
 
 The allocation and loader checks, forward loop and cache slice handoff,
 attention body, weight slicing, and Q8_0 bounds are modeled separately.
@@ -151,13 +155,17 @@ The model uses shared slices for the cache write slots, attention output, and
 scores to check indexing. It does not model mutation or floating-point
 semantics.
 
-Callers still have to fill positions in order
-(`model.rs::State::forward@doc`). Bounds alone do not establish that the
-cache contains the right prefix or that attention chose the right KV head.
-For example, replacing `h / kv_mul` with `h % n_kv_heads` can preserve
-bounds. For the two generated helpers, the exact endpoint postconditions also
-reject in-bounds layout errors. Numerical correctness, worker dispatch, and
-whole-crate memory safety are outside the proof scope.
+The runtime enforces the position contract in `model.rs::State::forward@doc`.
+The committed prefix is `0..next_pos`. An accepted step writes row `pos`
+in each layer before attention reads `0..pos + 1`, then advances `next_pos`
+after computing logits. A returned error leaves the committed prefix intact.
+The composition model uses the exact row-range postcondition to place the end
+of the written row at the end of that layer's attention window. It proves
+index arithmetic for one position. Rust tests exercise the sequence
+transitions. Cache contents, the correctness of the GQA head mapping,
+numerical correctness, worker dispatch, and whole-crate memory safety are
+outside the proof scope. The exact endpoint postconditions reject in-bounds
+layout errors in the two generated helpers.
 
 ## 4. Reproducing the check
 
