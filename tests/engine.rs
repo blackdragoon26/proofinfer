@@ -123,6 +123,9 @@ fn forward_rejects_a_position_past_the_kv_cache() {
     let w = tiny();
     let mut s = State::new(&w.config).unwrap();
     let last = w.config.seq_len - 1;
+    for pos in 0..last {
+        s.forward(&w, pos as u32, pos).unwrap();
+    }
     assert!(s.forward(&w, 0, last).is_ok());
     assert!(s.forward(&w, 0, last + 1).is_err());
     assert!(s.forward(&w, 0, usize::MAX).is_err());
@@ -131,7 +134,7 @@ fn forward_rejects_a_position_past_the_kv_cache() {
 #[test]
 fn logits_do_not_depend_on_later_tokens() {
     // The causality property. Feed a short prefix, record the logits at every
-    // position, then feed a longer sequence in the same State and re-read the
+    // position, then feed a longer sequence in a fresh State and re-read the
     // early positions. Nothing about a causal model may change.
     let w = gqa();
 
@@ -183,9 +186,7 @@ fn forward_is_deterministic_across_identical_runs() {
 
 #[test]
 fn a_fresh_state_and_a_reset_state_agree() {
-    // `reset` exists so a `State` can be reused. If it did not fully clear the
-    // cache, the second sequence would be decoded against the first one's keys
-    // and values.
+    // A reset state can decode a new sequence from position zero.
     let w = tiny();
     let tokens: Vec<u32> = (0..6).map(|i| (i * 11) as u32 % 48).collect();
 
@@ -423,13 +424,12 @@ fn argmax_is_total_on_empty_and_surfaces_first_nan() {
 fn generate_returns_the_requested_number_of_tokens() {
     let w = tiny();
     let prompt = vec![1u32, 10, 20, 30];
-    // A fresh State per count: `generate` consumes positions, so reusing one
-    // would run the second case against a cache already filled by the first.
+    let mut s = State::new(&w.config).unwrap();
     for n in [0usize, 1, 5, 10] {
-        let mut s = State::new(&w.config).unwrap();
         let gen = generate(&w, &mut s, &prompt, n).unwrap();
         assert_eq!(gen.len(), n, "asked for {n} tokens");
         assert!(gen.iter().all(|&t| (t as usize) < w.config.vocab_size));
+        assert_eq!(s.next_position(), prompt.len() + n.saturating_sub(1));
     }
 }
 
@@ -622,6 +622,8 @@ fn generate_rejects_nan_logits_even_at_bos_index() {
     let mut s = State::new(&w.config).unwrap();
     let err = generate(&w, &mut s, &[2], 4).unwrap_err();
     assert_eq!(err, proofinfer::model::RunError::NonFiniteLogit { pos: 0 });
+    // The forward succeeded and committed the prompt before sampling failed.
+    assert_eq!(s.next_position(), 1);
 }
 
 #[test]

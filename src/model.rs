@@ -62,15 +62,13 @@ impl Error for LoadError {}
 
 /// Errors from running the model.
 ///
-/// Separate from [`LoadError`] because these are not about a bad file: they
-/// are about the *caller* asking for something the model cannot do, such as a
-/// token outside the vocabulary or a position beyond the KV cache. Both are
-/// recoverable and both are the caller's mistake, so they get their own type
-/// rather than being folded into the loader's error space.
+/// Separate from [`LoadError`] because these describe invalid run inputs or
+/// failures during inference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     TokenOutOfRange { token: u32, vocab_size: usize },
     PositionOutOfRange { pos: usize, seq_len: usize },
+    PositionOutOfOrder { pos: usize, expected: usize },
     TooManyTokens { requested: usize, seq_len: usize },
     EmptyPrompt,
     StateMismatch { detail: String },
@@ -89,6 +87,9 @@ impl fmt::Display for RunError {
                 f,
                 "position {pos} is past the end of the KV cache (seq_len = {seq_len})"
             ),
+            RunError::PositionOutOfOrder { pos, expected } => {
+                write!(f, "position {pos} is out of order (expected {expected})")
+            }
             RunError::TooManyTokens { requested, seq_len } => write!(
                 f,
                 "{requested} tokens will not fit in a context of {seq_len}"
@@ -590,6 +591,8 @@ pub struct State {
     /// of [`State::forward`] so mismatched `(State, Weights)` pairs return an
     /// error instead of panicking inside a layer.
     pub(crate) config: Config,
+    /// Number of committed positions. The valid prefix is `0..next_pos`.
+    next_pos: usize,
     /// The residual stream. This is the vector that flows through the layers.
     pub(crate) x: Vec<f32>,
     /// Generic scratch for a normalised or projected activation.
@@ -640,6 +643,7 @@ impl State {
 
         Ok(State {
             config: *config,
+            next_pos: 0,
             x: try_zeroed_f32_vec("x", d)?,
             xb: try_zeroed_f32_vec("xb", d)?,
             hb: try_zeroed_f32_vec("hb", config.hidden_dim)?,
@@ -665,21 +669,58 @@ impl State {
         &self.logits
     }
 
-    /// Forget the KV cache, so the same `State` can decode a new sequence.
+    /// The next position to forward, or `config.seq_len` when the cache is full.
+    pub fn next_position(&self) -> usize {
+        self.next_pos
+    }
+
+    /// Start a new sequence at position zero.
     ///
-    /// Zeroing rather than tracking a high-water mark: the cache is written
-    /// before it is read at every position, so stale entries are never
-    /// observable, and this keeps `forward` free of any "is this position
-    /// fresh" bookkeeping.
+    /// This discards the committed prefix in constant time. Each layer writes
+    /// the current row before attention reads it, and future rows stay outside
+    /// the attention window. Scratch buffers and the last logits are retained.
     pub fn reset(&mut self) {
-        self.key_cache.fill(0.0);
-        self.value_cache.fill(0.0);
+        self.next_pos = 0;
     }
 
     /// Number of floats held by each KV cache. Exposed so the CLI can report
     /// the memory the cache is actually using.
     pub fn cache_len(&self) -> usize {
         self.key_cache.len()
+    }
+
+    pub(crate) fn check_config(&self, cfg: &Config) -> Result<(), RunError> {
+        if self.config != *cfg {
+            return Err(RunError::StateMismatch {
+                detail: format!(
+                    "state config {:?} does not match weights config {:?}",
+                    self.config, cfg
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_step(&self, token: u32, pos: usize) -> Result<(), RunError> {
+        check_token(token, self.config.vocab_size)?;
+        if pos >= self.config.seq_len {
+            return Err(RunError::PositionOutOfRange {
+                pos,
+                seq_len: self.config.seq_len,
+            });
+        }
+        if pos != self.next_pos {
+            return Err(RunError::PositionOutOfOrder {
+                pos,
+                expected: self.next_pos,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_step(&mut self, pos: usize) -> &[f32] {
+        self.next_pos = pos + 1;
+        &self.logits
     }
 
     /// Run one token at `pos` and return the resulting logits.
@@ -698,33 +739,16 @@ impl State {
     /// O(t) work per step, O(n^2) total but with a tiny constant, and O(1) extra
     /// work compared to a cached implementation.
     ///
-    /// The price is that the cache is the memory cost listed on [`State`], and
-    /// that positions must be filled in order. Feeding position 7 before
-    /// position 3 would leave a hole that attention would read as zeros, which
-    /// is why `pos` is an explicit argument rather than an internal counter: the
-    /// ordering is the caller's responsibility and should be visible.
+    /// `pos` must equal [`Self::next_position`] and be within the context.
+    /// An in-range position ahead of or behind it returns
+    /// [`RunError::PositionOutOfOrder`].
+    /// Success commits the row at `pos` in every layer and advances by one.
+    /// A returned error leaves the committed prefix intact. If it occurred at
+    /// the next position, the caller can correct the input and retry there.
     pub fn forward(&mut self, w: &Weights, token: u32, pos: usize) -> Result<&[f32], RunError> {
         let cfg = &w.config;
-        if self.config != *cfg {
-            return Err(RunError::StateMismatch {
-                detail: format!(
-                    "state config {:?} does not match weights config {:?}",
-                    self.config, cfg
-                ),
-            });
-        }
-        if token as usize >= cfg.vocab_size {
-            return Err(RunError::TokenOutOfRange {
-                token,
-                vocab_size: cfg.vocab_size,
-            });
-        }
-        if pos >= cfg.seq_len {
-            return Err(RunError::PositionOutOfRange {
-                pos,
-                seq_len: cfg.seq_len,
-            });
-        }
+        self.check_config(cfg)?;
+        self.check_step(token, pos)?;
 
         let dims = w.attention_dims();
         let d = cfg.dim;
@@ -819,7 +843,7 @@ impl State {
             d,
         );
 
-        Ok(&self.logits)
+        Ok(self.commit_step(pos))
     }
 }
 
@@ -1000,11 +1024,50 @@ pub(crate) fn select_next_token(
     Ok(candidates[last_idx].0 as u32)
 }
 
-/// Generate up to `n` tokens after `prompt`, calling `on_token` for each
-/// emitted token as soon as it is produced.
+fn check_token(token: u32, vocab_size: usize) -> Result<(), RunError> {
+    if token as usize >= vocab_size {
+        return Err(RunError::TokenOutOfRange { token, vocab_size });
+    }
+    Ok(())
+}
+
+pub(crate) fn check_generation_input(
+    cfg: &Config,
+    prompt: &[u32],
+    n: usize,
+    sample: SampleConfig,
+) -> Result<(), RunError> {
+    sample.validate()?;
+    if prompt.is_empty() {
+        return Err(RunError::EmptyPrompt);
+    }
+    if prompt
+        .len()
+        .checked_add(n)
+        .map_or(true, |total| total > cfg.seq_len)
+    {
+        return Err(RunError::TooManyTokens {
+            requested: prompt.len().saturating_add(n),
+            seq_len: cfg.seq_len,
+        });
+    }
+    for &token in prompt {
+        check_token(token, cfg.vocab_size)?;
+    }
+    Ok(())
+}
+
+/// Generate up to `n` tokens after `prompt`, returning the number delivered
+/// to `on_token`.
 ///
-/// Returning `false` from `on_token` stops generation early without error.
-/// Returns the number of tokens delivered to `on_token`.
+/// Generation checks the sampling config, prompt, budget and state compatibility
+/// before resetting the state. It then forwards all prompt tokens, even when
+/// `n` is zero. Positions commit when their forward calls succeed.
+///
+/// A predicted BOS ends the sequence before delivery or forwarding. Returning
+/// `false` from the callback or reaching the budget stops after delivery but
+/// before forwarding that token. [`State::next_position`] tells the caller
+/// where to forward that last delivered token to continue manually.
 pub fn generate_sampled_stream<F>(
     w: &Weights,
     state: &mut State,
@@ -1016,23 +1079,9 @@ pub fn generate_sampled_stream<F>(
 where
     F: FnMut(u32) -> bool,
 {
-    sample.validate()?;
-    if prompt.is_empty() {
-        // An empty prompt has no last token to condition on, so there is
-        // nothing to continue from. Silently starting from BOS instead would
-        // hide a caller bug behind a plausible-looking result.
-        return Err(RunError::EmptyPrompt);
-    }
-    if prompt
-        .len()
-        .checked_add(n)
-        .map_or(true, |total| total > w.config.seq_len)
-    {
-        return Err(RunError::TooManyTokens {
-            requested: prompt.len().saturating_add(n),
-            seq_len: w.config.seq_len,
-        });
-    }
+    check_generation_input(&w.config, prompt, n, sample)?;
+    state.check_config(&w.config)?;
+    state.reset();
 
     let mut rng = Rng::new(sample.seed);
     let mut probs: Vec<f32> = Vec::new();
@@ -1076,6 +1125,8 @@ where
 
 /// Greedy-decode up to `n` tokens after `prompt`, streaming each token to
 /// `on_token` as it is produced.
+///
+/// See [`generate_sampled_stream`] for state reuse and stopping behavior.
 pub fn generate_stream<F>(
     w: &Weights,
     state: &mut State,
@@ -1100,11 +1151,14 @@ where
 ///
 /// # Forward-pass accounting
 ///
+/// See [`generate_sampled_stream`] for state reuse and stopping behavior.
+///
 /// The prompt fills positions `0..prompt.len()`. The logits produced by the
 /// *last* prompt token are the ones that predict the first generated token, so
 /// that pass is not wasted. Each subsequent generated token needs exactly one
 /// more pass, and the loop stops before issuing a pass whose output it would
-/// not use. Total passes: `prompt.len() + n.saturating_sub(1)`.
+/// not use. If generation reaches the token budget, it runs
+/// `prompt.len() + n.saturating_sub(1)` passes.
 ///
 /// Returns the generated tokens, excluding the prompt.
 ///
